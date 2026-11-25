@@ -1,0 +1,12 @@
+[package]
+name = "vfsctl"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "shamctl"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true

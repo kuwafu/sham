@@ -1,0 +1,110 @@
+use crate::runtime::DaemonRuntime;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+use sync_core::RemoteStorage;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tracing::{error, info};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum IpcRequest {
+    Status,
+    Reconcile { #[serde(default)] dry_run: bool },
+    Pin { path: String },
+    Unpin { path: String },
+    Hydrate { path: String },
+    Dehydrate { path: String },
+    Hold { path: String },
+    ReleaseHold { path: String },
+    ApproveDelete,
+    NukeRebuild,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IpcResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl IpcResponse {
+    fn ok_val<T: Serialize>(v: T) -> Self {
+        Self {
+            ok: true,
+            data: serde_json::to_value(v).ok(),
+            error: None,
+        }
+    }
+    fn err_msg(e: impl ToString) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(e.to_string()),
+        }
+    }
+}
+
+pub async fn serve_ipc<R: RemoteStorage + 'static>(
+    socket_path: &Path,
+    rt: Arc<DaemonRuntime<R>>,
+) -> std::io::Result<()> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if socket_path.exists() {
+        let _ = std::fs::remove_file(socket_path);
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    info!(socket = %socket_path.display(), "IPC server listening");
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let rt_clone = Arc::clone(&rt);
+        tokio::spawn(async move {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let resp = match serde_json::from_str::<IpcRequest>(&line) {
+                    Ok(req) => handle_req(req, rt_clone).await,
+                    Err(e) => IpcResponse::err_msg(format!("invalid json request: {e}")),
+                };
+                if let Ok(mut out) = serde_json::to_string(&resp) {
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes()).await;
+                }
+            }
+        });
+    }
+}
+
+async fn handle_req<R: RemoteStorage + 'static>(
+    req: IpcRequest,
+    rt: Arc<DaemonRuntime<R>>,
+) -> IpcResponse {
+    let res = tokio::task::spawn_blocking(move || match req {
+        IpcRequest::Status => rt.status().map(IpcResponse::ok_val),
+        IpcRequest::Reconcile { dry_run } => rt.run_reconcile(dry_run, false).map(IpcResponse::ok_val),
+        IpcRequest::ApproveDelete => rt.run_reconcile(false, true).map(IpcResponse::ok_val),
+        IpcRequest::Pin { path } => rt.set_pin(&path, true).map(|_| IpcResponse::ok_val("pinned")),
+        IpcRequest::Unpin { path } => rt.set_pin(&path, false).map(|_| IpcResponse::ok_val("unpinned")),
+        IpcRequest::Hydrate { path } => rt.hydrate_now(&path).map(|sz| IpcResponse::ok_val(serde_json::json!({ "hydrated_bytes": sz }))),
+        IpcRequest::Dehydrate { path } => rt.dehydrate_now(&path).map(|_| IpcResponse::ok_val("dehydrated")),
+        IpcRequest::Hold { path } => rt.hold_path(&path, false).map(|_| IpcResponse::ok_val("held")),
+        IpcRequest::ReleaseHold { path } => rt.hold_path(&path, true).map(|_| IpcResponse::ok_val("released")),
+        IpcRequest::NukeRebuild => rt.nuke_rebuild_salvage().map(|n| IpcResponse::ok_val(serde_json::json!({ "salvaged": n }))),
+    })
+    .await;
+
+    match res {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => IpcResponse::err_msg(e),
+        Err(e) => {
+            error!(error = %e, "IPC handler panicked");
+            IpcResponse::err_msg("internal worker error")
+        }
+    }
+}

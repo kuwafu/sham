@@ -1,0 +1,12 @@
+[package]
+name = "remote-smb"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sync-core = { path = "../sync-core" }
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

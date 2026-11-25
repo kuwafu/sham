@@ -1,0 +1,15 @@
+[package]
+name = "vfs-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sync-core = { path = "../sync-core" }
+dashmap.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser.workspace = true
+libc.workspace = true

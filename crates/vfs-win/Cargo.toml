@@ -1,0 +1,8 @@
+[package]
+name = "vfs-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sync-core = { path = "../sync-core" }
+tracing.workspace = true

@@ -1,0 +1,81 @@
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(name = "shamctl", about = "Control CLI for shamd")]
+struct Cli {
+    #[arg(long, env = "SHAM_SOCKET", default_value = "/tmp/sham-demo/sham.sock")]
+    socket: PathBuf,
+    #[arg(long)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Status,
+    Reconcile {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Pin { path: String },
+    Unpin { path: String },
+    Hydrate { path: String },
+    Dehydrate { path: String },
+    Hold { path: String },
+    ReleaseHold { path: String },
+    ApproveDelete,
+    NukeRebuild,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let payload: Value = match cli.command {
+        Command::Status => json!({ "cmd": "status" }),
+        Command::Reconcile { dry_run } => json!({ "cmd": "reconcile", "dry_run": dry_run }),
+        Command::Pin { path } => json!({ "cmd": "pin", "path": path }),
+        Command::Unpin { path } => json!({ "cmd": "unpin", "path": path }),
+        Command::Hydrate { path } => json!({ "cmd": "hydrate", "path": path }),
+        Command::Dehydrate { path } => json!({ "cmd": "dehydrate", "path": path }),
+        Command::Hold { path } => json!({ "cmd": "hold", "path": path }),
+        Command::ReleaseHold { path } => json!({ "cmd": "release-hold", "path": path }),
+        Command::ApproveDelete => json!({ "cmd": "approve-delete" }),
+        Command::NukeRebuild => json!({ "cmd": "nuke-rebuild" }),
+    };
+
+    let mut stream = match UnixStream::connect(&cli.socket) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to connect to {}: {e}", cli.socket.display());
+            std::process::exit(1);
+        }
+    };
+
+    let line = format!("{payload}\n");
+    if let Err(e) = stream.write_all(line.as_bytes()) {
+        eprintln!("write failed: {e}");
+        std::process::exit(1);
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    if let Err(e) = reader.read_line(&mut resp_line) {
+        eprintln!("read failed: {e}");
+        std::process::exit(1);
+    }
+
+    if cli.json {
+        print!("{resp_line}");
+    } else if let Ok(v) = serde_json::from_str::<Value>(&resp_line) {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or(resp_line));
+        if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+            std::process::exit(2);
+        }
+    } else {
+        print!("{resp_line}");
+    }
+}

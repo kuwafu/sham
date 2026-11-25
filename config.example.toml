@@ -1,0 +1,24 @@
+[remote]
+host = "100.x.y.z"
+port = 445
+share = "zfs-share"
+sentinel_file = ".vfs_root_marker"
+probe_timeout_ms = 500
+
+[local]
+mount_point = "/mnt/sham"
+cache_dir = "/var/tmp/sham-cache"
+db_path = "/var/tmp/sham-cache/state.db"
+min_free_gb = 10
+
+[sync]
+reconcile_interval_sec = 30
+writeback_debounce_ms = 2500
+quiet_period_sec = 3
+delete_breaker_min_count = 10
+delete_breaker_ratio = 0.05
+orphan_tmp_gc_sec = 3600
+
+[ipc]
+socket_path = "/run/user/1000/sham.sock"
+trigger_bind = "100.x.y.z:9876"
