@@ -15,11 +15,25 @@ pub struct RemoteConfig {
     pub host: String,
     pub port: u16,
     pub share: String,
+    #[serde(default)]
+    pub username: String,
+    /// パスワードを読み込む環境変数名 (例: "SHAM_SMB_PASSWORD")。空ならパスワードなし/Guest
+    #[serde(default)]
+    pub password_env: Option<String>,
     pub sentinel_file: String,
     pub probe_timeout_ms: u64,
-    /// v0.0.1 ローカル検証用: 指定時は SMB の代わりにこのディレクトリを擬似ZFS正本として使う
+    /// ローカル検証用: 指定時は SMB の代わりにこのディレクトリを擬似ZFS正本として使う
     #[serde(default)]
     pub mock_root: Option<PathBuf>,
+}
+
+impl RemoteConfig {
+    pub fn resolve_password(&self) -> String {
+        match self.password_env.as_deref() {
+            Some(env_name) if !env_name.is_empty() => std::env::var(env_name).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -8,6 +8,9 @@ use crate::events::DaemonEvent;
 use crate::runtime::DaemonRuntime;
 use clap::Parser;
 use remote_smb::mock_local::LocalMockRemote;
+use remote_smb::smb_client::{SmbRemote, SmbRemoteConfig};
+use remote_smb::RemoteBackend;
+use std::time::Duration;
 use std::path::PathBuf;
 use std::sync::Arc;
 use sync_core::config::Config;
@@ -41,15 +44,29 @@ async fn main() {
         }
     };
 
-    let mock_root = match config.remote.mock_root.clone() {
-        Some(p) => p,
-        None => {
-            error!("remote.mock_root is required until smb_client.rs is wired");
-            std::process::exit(1);
+    let remote = Arc::new(match config.remote.mock_root.clone() {
+        Some(p) => {
+            info!(mock_root = %p.display(), "using LocalMockRemote backend");
+            RemoteBackend::Mock(LocalMockRemote::new(p).expect("init mock remote"))
         }
-    };
-
-    let remote = Arc::new(LocalMockRemote::new(mock_root).expect("init mock remote"));
+        None => {
+            info!(
+                host = %config.remote.host,
+                port = config.remote.port,
+                share = %config.remote.share,
+                "using user-space SMB2/3 backend"
+            );
+            let smb_cfg = SmbRemoteConfig {
+                host: config.remote.host.clone(),
+                port: config.remote.port,
+                share: config.remote.share.clone(),
+                username: config.remote.username.clone(),
+                password: config.remote.resolve_password(),
+                op_timeout: Duration::from_secs(15),
+            };
+            RemoteBackend::Smb(SmbRemote::new(smb_cfg).expect("init smb remote"))
+        }
+    });
     let db = Arc::new(StateDb::open(&config.local.db_path).expect("open state db"));
     let locks = Arc::new(PathLockManager::new());
 
@@ -108,7 +125,7 @@ async fn main() {
             while let Some(path) = hyd_rx.recv().await {
                 rt_hyd.emit(DaemonEvent::Hydrated {
                     path,
-                    ts: DaemonRuntime::<LocalMockRemote>::now_sec(),
+                    ts: DaemonRuntime::<RemoteBackend>::now_sec(),
                 });
             }
         });
