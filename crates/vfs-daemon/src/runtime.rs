@@ -1,9 +1,11 @@
+use crate::events::DaemonEvent;
 use crate::notify::send_alert;
+use remote_smb::probe::{probe_tcp, BackoffController};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use sync_core::config::Config;
 use sync_core::db::recovery::{nuke_and_rebuild, rollback_syncing_on_startup};
 use sync_core::db::repo::StateDb;
@@ -17,12 +19,14 @@ use sync_core::pipeline::writeback::{writeback_file, WritebackOutcome};
 use sync_core::state::lock::PathLockManager;
 use sync_core::state::machine::FileState;
 use sync_core::{FetchContext, RemoteStorage};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::broadcast;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 #[derive(Debug, Serialize)]
 pub struct StatusSnapshot {
+    pub online: bool,
     pub total_entries: usize,
     pub dirty_count: usize,
     pub syncing_count: usize,
@@ -48,10 +52,21 @@ pub struct DaemonRuntime<R: RemoteStorage + 'static> {
     pub locks: Arc<PathLockManager>,
     pub ignore: IgnoreMatcher,
     breaker_tripped: AtomicBool,
+    online: AtomicBool,
+    backoff: Mutex<BackoffController>,
+    events_tx: broadcast::Sender<DaemonEvent>,
+    writeback_tx: UnboundedSender<String>,
 }
 
 impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
-    pub fn new(config: Config, remote: Arc<R>, db: Arc<StateDb>, locks: Arc<PathLockManager>) -> Self {
+    pub fn new(
+        config: Config,
+        remote: Arc<R>,
+        db: Arc<StateDb>,
+        locks: Arc<PathLockManager>,
+        writeback_tx: UnboundedSender<String>,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(256);
         Self {
             config,
             remote,
@@ -59,6 +74,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             locks,
             ignore: IgnoreMatcher::default(),
             breaker_tripped: AtomicBool::new(false),
+            online: AtomicBool::new(true),
+            backoff: Mutex::new(BackoffController::default()),
+            events_tx,
+            writeback_tx,
         }
     }
 
@@ -73,12 +92,86 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         self.config.local.min_free_gb.saturating_mul(1024 * 1024 * 1024)
     }
 
+    pub fn is_online(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn emit(&self, ev: DaemonEvent) {
+        let _ = self.events_tx.send(ev);
+    }
+
     pub fn startup_recover(&self) -> Result<Vec<String>> {
         let rolled = rollback_syncing_on_startup(&self.db)?;
         if !rolled.is_empty() {
             warn!(count = rolled.len(), "rolled back stuck Syncing entries to Dirty");
+            for p in &rolled {
+                let _ = self.writeback_tx.send(p.clone());
+            }
         }
         Ok(rolled)
+    }
+
+    pub fn requeue_all_dirty(&self) {
+        if let Ok(dirty) = self.db.list_by_state(FileState::Dirty) {
+            if !dirty.is_empty() {
+                info!(count = dirty.len(), "re-queueing dirty files after reconnect");
+                for rec in dirty {
+                    let _ = self.writeback_tx.send(rec.norm_path);
+                }
+            }
+        }
+    }
+
+    /// ADD-04: TCP 445 事前疎通プローブ (モック時は .simulate_offline の有無で擬似オフライン)
+    pub async fn probe_remote(&self) -> bool {
+        if let Some(ref mock_root) = self.config.remote.mock_root {
+            !mock_root.join(".simulate_offline").exists()
+        } else {
+            probe_tcp(
+                &self.config.remote.host,
+                self.config.remote.port,
+                self.config.remote.probe_timeout_ms,
+            )
+            .await
+        }
+    }
+
+    /// 疎通結果を反映し、(現在オンラインか, オフラインから今復帰したか) を返す
+    pub fn record_probe_result(&self, reachable: bool) -> (bool, bool) {
+        let now = StdInstant::now();
+        let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if reachable {
+            backoff.record_success();
+            let was_online = self.online.swap(true, Ordering::Relaxed);
+            drop(backoff);
+            if !was_online {
+                info!("remote connectivity restored; switching back to ONLINE");
+                self.emit(DaemonEvent::Online { ts: Self::now_sec() });
+                return (true, true);
+            }
+            (true, false)
+        } else {
+            let delay = backoff.record_failure(now);
+            let was_online = self.online.swap(false, Ordering::Relaxed);
+            drop(backoff);
+            if was_online {
+                warn!(backoff_sec = delay.as_secs(), "remote unreachable; switching to OFFLINE");
+                self.emit(DaemonEvent::Offline {
+                    backoff_sec: delay.as_secs(),
+                    ts: Self::now_sec(),
+                });
+            }
+            (false, false)
+        }
+    }
+
+    pub fn is_backoff_ready(&self) -> bool {
+        let backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        backoff.is_ready(StdInstant::now())
     }
 
     pub fn status(&self) -> Result<StatusSnapshot> {
@@ -87,6 +180,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let syncing_count = all.iter().filter(|r| r.state == FileState::Syncing).count();
         let pinned_count = all.iter().filter(|r| r.is_pinned).count();
         Ok(StatusSnapshot {
+            online: self.is_online(),
             total_entries: all.len(),
             dirty_count,
             syncing_count,
@@ -96,6 +190,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
     }
 
     pub fn run_reconcile(&self, dry_run: bool, approve_delete: bool) -> Result<ReconcileSummary> {
+        if !self.is_online() {
+            return Err(SyncError::Offline("remote is currently offline".into()));
+        }
+
         let opts = ReconcileOptions {
             sentinel_file: self.config.remote.sentinel_file.clone(),
             quiet_period_sec: self.config.sync.quiet_period_sec,
@@ -122,20 +220,28 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             }
             Err(SyncError::CircuitBreakerTripped { count, ratio }) => {
                 self.breaker_tripped.store(true, Ordering::Relaxed);
+                self.emit(DaemonEvent::CircuitBreakerTripped {
+                    count,
+                    ratio,
+                    ts: now,
+                });
                 send_alert(
                     "SHAM: 大量削除ブレーカー発動",
-                    &format!("{count}件 ({:.1}%) の削除を検知し停止しました。shamctl approve-delete で承認してください。", ratio * 100.0),
+                    &format!(
+                        "{count}件 ({:.1}%) の削除を検知し停止しました。shamctl approve-delete で承認してください。",
+                        ratio * 100.0
+                    ),
                 );
                 return Err(SyncError::CircuitBreakerTripped { count, ratio });
             }
             Err(SyncError::SentinelMissing) => {
+                self.emit(DaemonEvent::SentinelMissing { ts: now });
                 send_alert("SHAM: 共有ルート異常", "センチネル未検出のため同期を中断しました。");
                 return Err(SyncError::SentinelMissing);
             }
             Err(e) => return Err(e),
         };
 
-        // Pin対象で未実体化/サーバー更新されたものを裏で自動再DL
         let mut rehydrated = 0usize;
         if !dry_run {
             for p in &report.pinned_needs_rehydrate {
@@ -153,6 +259,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 .is_ok()
                 {
                     rehydrated += 1;
+                    self.emit(DaemonEvent::Hydrated {
+                        path: p.clone(),
+                        ts: now,
+                    });
                 }
             }
             let _ = gc_orphan_remote_tmps(
@@ -160,6 +270,13 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 now,
                 self.config.sync.orphan_tmp_gc_sec,
             );
+            if !report.added.is_empty() || !report.deleted.is_empty() {
+                self.emit(DaemonEvent::Reconciled {
+                    added: report.added.len(),
+                    deleted: report.deleted.len(),
+                    ts: now,
+                });
+            }
         }
 
         Ok(ReconcileSummary {
@@ -181,7 +298,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         rt.is_pinned = pinned;
         self.locks.upsert(norm.clone(), rt);
         if pinned {
-            let _ = hydrate_file(
+            let h = hydrate_file(
                 self.remote.as_ref(),
                 self.db.as_ref(),
                 self.locks.as_ref(),
@@ -192,6 +309,12 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 Self::now_sec(),
                 available_disk_bytes,
             )?;
+            if !h.already_hydrated {
+                self.emit(DaemonEvent::Hydrated {
+                    path: norm,
+                    ts: Self::now_sec(),
+                });
+            }
         }
         Ok(())
     }
@@ -210,6 +333,12 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             Self::now_sec(),
             available_disk_bytes,
         )?;
+        if !res.already_hydrated {
+            self.emit(DaemonEvent::Hydrated {
+                path: norm,
+                ts: Self::now_sec(),
+            });
+        }
         Ok(res.size)
     }
 
@@ -264,7 +393,54 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         Ok(report.salvaged_files.len())
     }
 
-    /// 書き込みデバウンスワーカー: 最終変更から writeback_debounce_ms 経過後に 2段階Write-back 実行
+    /// 定期疎通監視・指数バックオフ復帰即Reconcile・定期Reconcile統合ループ
+    pub async fn run_connectivity_and_reconcile_loop(self: Arc<Self>) {
+        let interval = Duration::from_secs(self.config.sync.reconcile_interval_sec.max(2));
+        let mut last_reconcile = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+
+        loop {
+            tick.tick().await;
+
+            // オフライン中は指数バックオフ待機明けのタイミングでのみ疎通確認
+            if !self.is_online() && !self.is_backoff_ready() {
+                continue;
+            }
+
+            let reachable = self.probe_remote().await;
+            let (is_online, just_recovered) = self.record_probe_result(reachable);
+
+            if !is_online {
+                continue;
+            }
+
+            if just_recovered {
+                let rt_step = Arc::clone(&self);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = rt_step.run_reconcile(false, false) {
+                        warn!(error = %e, "reconcile on reconnect failed");
+                    }
+                    rt_step.requeue_all_dirty();
+                })
+                .await;
+                last_reconcile = Instant::now();
+                continue;
+            }
+
+            if last_reconcile.elapsed() >= interval {
+                let rt_step = Arc::clone(&self);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = rt_step.run_reconcile(false, false) {
+                        warn!(error = %e, "periodic reconcile error");
+                    }
+                })
+                .await;
+                last_reconcile = Instant::now();
+            }
+        }
+    }
+
+    /// 書き込みデバウンスワーカー
     pub async fn run_writeback_worker(self: Arc<Self>, mut rx: UnboundedReceiver<String>) {
         let debounce = Duration::from_millis(self.config.sync.writeback_debounce_ms);
         let mut pending: HashMap<String, Instant> = HashMap::new();
@@ -290,6 +466,15 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
 
                     for path in ready {
                         pending.remove(&path);
+
+                        // オフライン中なら書戻しせずDirty維持（復帰時に自動再投入）
+                        if !self.probe_remote().await {
+                            self.record_probe_result(false);
+                            info!(path = %path, "deferred writeback while offline; keeping Dirty");
+                            continue;
+                        }
+                        self.record_probe_result(true);
+
                         let stamp = Self::now_sec().to_string();
                         let rt = Arc::clone(&self);
                         let p_clone = path.clone();
@@ -308,8 +493,17 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                         match res {
                             Ok(Ok(WritebackOutcome::Synced { norm_path, .. })) => {
                                 info!(path = %norm_path, "writeback synced");
+                                self.emit(DaemonEvent::Synced {
+                                    path: norm_path,
+                                    ts: Self::now_sec(),
+                                });
                             }
                             Ok(Ok(WritebackOutcome::Conflicted { norm_path, conflict_path })) => {
+                                self.emit(DaemonEvent::ConflictDetected {
+                                    path: norm_path.clone(),
+                                    conflict_path: conflict_path.clone(),
+                                    ts: Self::now_sec(),
+                                });
                                 send_alert(
                                     "SHAM: 競合検知 (.conflict 退避)",
                                     &format!("{norm_path} -> {conflict_path}"),

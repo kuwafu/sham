@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sync_core::RemoteStorage;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, info};
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +19,7 @@ pub enum IpcRequest {
     Dehydrate { path: String },
     Hold { path: String },
     ReleaseHold { path: String },
+    Watch,
     ApproveDelete,
     NukeRebuild,
 }
@@ -68,13 +70,38 @@ pub async fn serve_ipc<R: RemoteStorage + 'static>(
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
             if let Ok(Some(line)) = lines.next_line().await {
-                let resp = match serde_json::from_str::<IpcRequest>(&line) {
-                    Ok(req) => handle_req(req, rt_clone).await,
-                    Err(e) => IpcResponse::err_msg(format!("invalid json request: {e}")),
-                };
-                if let Ok(mut out) = serde_json::to_string(&resp) {
-                    out.push('\n');
-                    let _ = writer.write_all(out.as_bytes()).await;
+                match serde_json::from_str::<IpcRequest>(&line) {
+                    Ok(IpcRequest::Watch) => {
+                        let mut rx = rt_clone.subscribe_events();
+                        loop {
+                            match rx.recv().await {
+                                Ok(ev) => {
+                                    if let Ok(mut out) = serde_json::to_string(&ev) {
+                                        out.push('\n');
+                                        if writer.write_all(out.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(RecvError::Lagged(_)) => continue,
+                                Err(RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                    Ok(req) => {
+                        let resp = handle_req(req, rt_clone).await;
+                        if let Ok(mut out) = serde_json::to_string(&resp) {
+                            out.push('\n');
+                            let _ = writer.write_all(out.as_bytes()).await;
+                        }
+                    }
+                    Err(e) => {
+                        let resp = IpcResponse::err_msg(format!("invalid json request: {e}"));
+                        if let Ok(mut out) = serde_json::to_string(&resp) {
+                            out.push('\n');
+                            let _ = writer.write_all(out.as_bytes()).await;
+                        }
+                    }
                 }
             }
         });
@@ -96,6 +123,7 @@ async fn handle_req<R: RemoteStorage + 'static>(
         IpcRequest::Hold { path } => rt.hold_path(&path, false).map(|_| IpcResponse::ok_val("held")),
         IpcRequest::ReleaseHold { path } => rt.hold_path(&path, true).map(|_| IpcResponse::ok_val("released")),
         IpcRequest::NukeRebuild => rt.nuke_rebuild_salvage().map(|n| IpcResponse::ok_val(serde_json::json!({ "salvaged": n }))),
+        IpcRequest::Watch => unreachable!(),
     })
     .await;
 

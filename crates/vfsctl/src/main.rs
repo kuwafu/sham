@@ -28,12 +28,15 @@ enum Command {
     Dehydrate { path: String },
     Hold { path: String },
     ReleaseHold { path: String },
+    Watch,
     ApproveDelete,
     NukeRebuild,
 }
 
 fn main() {
     let cli = Cli::parse();
+    let is_watch = matches!(cli.command, Command::Watch);
+
     let payload: Value = match cli.command {
         Command::Status => json!({ "cmd": "status" }),
         Command::Reconcile { dry_run } => json!({ "cmd": "reconcile", "dry_run": dry_run }),
@@ -43,6 +46,7 @@ fn main() {
         Command::Dehydrate { path } => json!({ "cmd": "dehydrate", "path": path }),
         Command::Hold { path } => json!({ "cmd": "hold", "path": path }),
         Command::ReleaseHold { path } => json!({ "cmd": "release-hold", "path": path }),
+        Command::Watch => json!({ "cmd": "watch" }),
         Command::ApproveDelete => json!({ "cmd": "approve-delete" }),
         Command::NukeRebuild => json!({ "cmd": "nuke-rebuild" }),
     };
@@ -62,6 +66,21 @@ fn main() {
     }
 
     let mut reader = BufReader::new(stream);
+    if is_watch {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        for next_line in reader.lines() {
+            match next_line {
+                Ok(l) => {
+                    let _ = writeln!(out, "{l}");
+                    let _ = out.flush();
+                }
+                Err(_) => break,
+            }
+        }
+        return;
+    }
+
     let mut resp_line = String::new();
     if let Err(e) = reader.read_line(&mut resp_line) {
         eprintln!("read failed: {e}");

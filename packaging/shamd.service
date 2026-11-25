@@ -1,0 +1,15 @@
+[Unit]
+Description=SHAM (SMB Hydrated Atomic Mount) Daemon
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/shamd --config %h/.config/sham/config.toml
+ExecStopPost=-/usr/bin/fusermount3 -uz %h/CloudDrive
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

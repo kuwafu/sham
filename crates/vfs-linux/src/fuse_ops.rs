@@ -39,6 +39,7 @@ pub struct ShamFuseFs<R: RemoteStorage + 'static> {
     next_fh: AtomicU64,
     handles: DashMap<u64, OpenHandle>,
     writeback_tx: UnboundedSender<String>,
+    hydrated_tx: UnboundedSender<String>,
     uid: u32,
     gid: u32,
 }
@@ -51,6 +52,7 @@ impl<R: RemoteStorage + 'static> ShamFuseFs<R> {
         cache_dir: PathBuf,
         min_free_bytes: u64,
         writeback_tx: UnboundedSender<String>,
+    hydrated_tx: UnboundedSender<String>,
     ) -> Self {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
@@ -64,6 +66,7 @@ impl<R: RemoteStorage + 'static> ShamFuseFs<R> {
             next_fh: AtomicU64::new(1),
             handles: DashMap::new(),
             writeback_tx,
+            hydrated_tx,
             uid,
             gid,
         }
@@ -155,7 +158,12 @@ impl<R: RemoteStorage + 'static> ShamFuseFs<R> {
             available_disk_bytes,
         );
         match res {
-            Ok(h) => Ok(h.cache_path),
+            Ok(h) => {
+                if !h.already_hydrated {
+                    let _ = self.hydrated_tx.send(norm_path.to_string());
+                }
+                Ok(h.cache_path)
+            }
             Err(e) => {
                 warn!(path = %norm_path, error = %e, "on-demand hydrate failed");
                 Err(libc::EIO)

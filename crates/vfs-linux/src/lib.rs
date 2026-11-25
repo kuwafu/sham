@@ -31,9 +31,10 @@ pub fn mount_background<R: RemoteStorage + 'static>(
     cache_dir: PathBuf,
     min_free_bytes: u64,
     writeback_tx: UnboundedSender<String>,
+    hydrated_tx: UnboundedSender<String>,
 ) -> Result<BackgroundSession> {
     std::fs::create_dir_all(mount_point)?;
-    let fs = ShamFuseFs::new(remote, db, locks, cache_dir, min_free_bytes, writeback_tx);
+    let fs = ShamFuseFs::new(remote, db, locks, cache_dir, min_free_bytes, writeback_tx, hydrated_tx);
     let opts = vec![
         MountOption::FSName("sham".into()),
         MountOption::RW,
