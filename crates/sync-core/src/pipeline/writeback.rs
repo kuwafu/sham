@@ -1,4 +1,4 @@
-use crate::db::repo::StateDb;
+use crate::db::repo::{PendingDeleteRecord, StateDb};
 use crate::error::{Result, SyncError};
 use crate::state::lock::PathLockManager;
 use crate::state::machine::FileState;
@@ -250,6 +250,62 @@ fn is_remote_mutated(
         // ローカル新規作成のつもりが、サーバー側に既に同名ファイルが存在していた場合は競合
         (None, Some(_)) => true,
         (_, None) => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDeleteOutcome {
+    Deleted,
+    AlreadyDeleted,
+    AbortedRemoteModified,
+}
+
+/// Route B Step 4: リモート最新 stat とベースラインの一致を確認したうえで安全に削除実行。
+/// リモート側が新しく書き換わっていた場合は削除を中止し、Reconcile で雲マーク復元させる。
+pub fn execute_pending_delete<R: RemoteStorage>(
+    remote: &R,
+    db: &StateDb,
+    entry: &PendingDeleteRecord,
+) -> Result<PendingDeleteOutcome> {
+    let rel = Path::new(&entry.norm_path);
+    match remote.stat(rel)? {
+        None => {
+            db.remove_pending_delete(&entry.norm_path)?;
+            info!(path = %entry.norm_path, "pending delete already absent on remote");
+            Ok(PendingDeleteOutcome::AlreadyDeleted)
+        }
+        Some(cur) => {
+            let baseline = FileMeta {
+                size: entry.base_size,
+                mtime_sec: entry.base_mtime,
+                is_dir: entry.is_dir,
+            };
+            let matches = if entry.is_dir && cur.is_dir {
+                true
+            } else if entry.base_mtime == 0 && entry.base_size == 0 {
+                true
+            } else {
+                baseline.matches_within(&cur, MTIME_TOLERANCE_SEC)
+            };
+
+            if !matches {
+                warn!(
+                    path = %entry.norm_path,
+                    base_size = entry.base_size,
+                    base_mtime = entry.base_mtime,
+                    cur_size = cur.size,
+                    cur_mtime = cur.mtime_sec,
+                    "aborted remote delete because remote file was modified; will restore placeholder"
+                );
+                db.remove_pending_delete(&entry.norm_path)?;
+                return Ok(PendingDeleteOutcome::AbortedRemoteModified);
+            }
+
+            remote.delete(rel)?;
+            db.remove_pending_delete(&entry.norm_path)?;
+            info!(path = %entry.norm_path, "propagated local deletion to remote");
+            Ok(PendingDeleteOutcome::Deleted)
+        }
     }
 }
 

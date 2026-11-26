@@ -2,6 +2,10 @@ use crate::error::{Result, SyncError};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+fn default_trash_retention_days() -> u64 {
+    30
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub remote: RemoteConfig,
@@ -42,6 +46,42 @@ pub struct LocalConfig {
     pub cache_dir: PathBuf,
     pub db_path: PathBuf,
     pub min_free_gb: u64,
+    /// ローカル専用の削除退避ディレクトリ (未指定時は <mount_point>_trash)
+    #[serde(default)]
+    pub trash_dir: Option<PathBuf>,
+    /// SHAM_trash の保持日数 (デフォルト: 30日)
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u64,
+    /// 日次ローテーションログ出力ディレクトリ (未指定時は cache_dir の親配下 logs)
+    #[serde(default)]
+    pub log_dir: Option<PathBuf>,
+}
+
+impl LocalConfig {
+    pub fn effective_trash_dir(&self) -> PathBuf {
+        if let Some(ref p) = self.trash_dir {
+            return p.clone();
+        }
+        let name = self
+            .mount_point
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SHAM");
+        match self.mount_point.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(format!("{name}_trash")),
+            _ => PathBuf::from(format!("{name}_trash")),
+        }
+    }
+
+    pub fn effective_log_dir(&self) -> PathBuf {
+        if let Some(ref p) = self.log_dir {
+            return p.clone();
+        }
+        match self.cache_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("logs"),
+            _ => PathBuf::from("logs"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

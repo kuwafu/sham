@@ -2,6 +2,7 @@ use crate::db::repo::{FileRecord, StateDb};
 use crate::error::{Result, SyncError};
 use crate::guard::filename::{detect_case_collisions, sanitize_and_validate};
 use crate::guard::ignore::IgnoreMatcher;
+use crate::pipeline::trash::archive_to_trash;
 use crate::state::lock::{EntryRuntimeState, PathLockManager};
 use crate::state::machine::FileState;
 use crate::{FileMeta, RemoteStorage};
@@ -34,7 +35,7 @@ pub struct ReconcileReport {
     pub preserved_dirty_zombies: Vec<String>,
 }
 
-/// サーバー正本とローカル SQLite 状態を突合する Reconcile 本体
+/// 既存テスト互換エントリーポイント
 pub fn reconcile<R: RemoteStorage>(
     remote: &R,
     db: &StateDb,
@@ -44,7 +45,25 @@ pub fn reconcile<R: RemoteStorage>(
     opts: &ReconcileOptions,
     now_sec: i64,
 ) -> Result<ReconcileReport> {
-    // ADD-01 ①: 共有ルートセンチネル確認
+    reconcile_with_trash(remote, db, locks, cache_dir, None, ignore, opts, false, now_sec)
+}
+
+/// v1.0 本番用 Reconcile:
+/// - `trash_dir` 指定時は Route A (リモート削除時キャッシュ実体の SHAM_trash 退避) を実行
+/// - `exclude_uncached_from_breaker` 有効時は未キャッシュ (0バイトプレースホルダー) の消失をCBカウントから除外
+/// - `pending_deletes` キュー処理中のパスは再追加をスキップ
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_with_trash<R: RemoteStorage>(
+    remote: &R,
+    db: &StateDb,
+    locks: &PathLockManager,
+    cache_dir: &Path,
+    trash_dir: Option<&Path>,
+    ignore: &IgnoreMatcher,
+    opts: &ReconcileOptions,
+    exclude_uncached_from_breaker: bool,
+    now_sec: i64,
+) -> Result<ReconcileReport> {
     if !remote.check_sentinel(&opts.sentinel_file)? {
         warn!(sentinel = %opts.sentinel_file, "sentinel missing; aborting reconcile");
         return Err(SyncError::SentinelMissing);
@@ -53,7 +72,6 @@ pub fn reconcile<R: RemoteStorage>(
     let raw_entries = remote.list_recursive()?;
     let mut report = ReconcileReport::default();
 
-    // 1. 特殊ファイル・禁止文字・.syncignore をフィルタ
     let mut valid_remote: HashMap<String, FileMeta> = HashMap::new();
     for entry in raw_entries {
         let raw_str = entry.rel_path.to_string_lossy();
@@ -64,7 +82,6 @@ pub fn reconcile<R: RemoteStorage>(
         let norm = match sanitize_and_validate(&raw_str) {
             Ok(n) => n,
             Err(_) => {
-                // `.vfs_root_marker` / `.tmp_sync_*` / 禁止文字 等は隔離・除外
                 if raw_str != opts.sentinel_file {
                     report.quarantined_invalid.push(raw_str.into_owned());
                 }
@@ -77,7 +94,6 @@ pub fn reconcile<R: RemoteStorage>(
         valid_remote.insert(norm, entry.meta);
     }
 
-    // 2. Linux ケース違い重複 (a.txt vs A.txt) を一括検出して同期対象から隔離
     let collisions: HashSet<String> =
         detect_case_collisions(valid_remote.keys().map(|s| s.as_str()));
     for col in &collisions {
@@ -85,47 +101,64 @@ pub fn reconcile<R: RemoteStorage>(
         report.quarantined_case_collision.push(col.clone());
     }
 
+    let pending_del_set: HashSet<String> = db
+        .list_pending_deletes()?
+        .into_iter()
+        .map(|p| p.norm_path)
+        .collect();
+
     let local_records = db.list_all()?;
     let local_map: HashMap<String, FileRecord> = local_records
         .into_iter()
         .map(|r| (r.norm_path.clone(), r))
         .collect();
     let total_local_count = local_map.len();
+    let total_cached_count = local_map.values().filter(|r| r.cache_uuid.is_some()).count();
 
-    // 3. 削除候補の抽出（ローカルにありリモートから消えたもの）
     let mut delete_candidates = Vec::new();
     for (path, rec) in &local_map {
         if valid_remote.contains_key(path) {
             continue;
         }
         if matches!(rec.state, FileState::Dirty | FileState::Syncing) {
-            // Dirty中のリモート削除は無視しローカル正本として再作成(ゾンビ復活)
             report.preserved_dirty_zombies.push(path.clone());
             continue;
         }
         delete_candidates.push(path.clone());
     }
 
-    // ADD-01 ②: 大量削除サーキットブレーカー検査
+    // 大量削除サーキットブレーカー検査
     if !delete_candidates.is_empty() && !opts.approve_delete {
-        let count = delete_candidates.len();
-        let ratio = if total_local_count > 0 {
-            count as f64 / total_local_count as f64
+        let (count, denom) = if exclude_uncached_from_breaker {
+            let cached_dels = delete_candidates
+                .iter()
+                .filter(|p| local_map.get(*p).and_then(|r| r.cache_uuid.as_ref()).is_some())
+                .count();
+            (cached_dels, total_cached_count)
         } else {
-            0.0
+            (delete_candidates.len(), total_local_count)
         };
-        let count_tripped = count >= opts.delete_breaker_min_count;
-        let ratio_tripped = total_local_count >= 5 && ratio >= opts.delete_breaker_ratio;
-        if count_tripped || ratio_tripped {
-            warn!(count, ratio, "mass-delete circuit breaker tripped");
-            return Err(SyncError::CircuitBreakerTripped { count, ratio });
+
+        if count > 0 {
+            let ratio = if denom > 0 {
+                count as f64 / denom as f64
+            } else {
+                0.0
+            };
+            let count_tripped = count >= opts.delete_breaker_min_count;
+            let ratio_tripped = denom >= 5 && ratio >= opts.delete_breaker_ratio;
+            if count_tripped || ratio_tripped {
+                warn!(count, ratio, "mass-delete circuit breaker tripped");
+                return Err(SyncError::CircuitBreakerTripped { count, ratio });
+            }
         }
     }
 
-    // 4. 新規・更新の反映
     let quiet_sec = opts.quiet_period_sec as i64;
     for (norm_path, rmeta) in &valid_remote {
-        // クワイエット期間: サーバー側 mtime が3秒以内の通常ファイルは書込途中とみなしてスキップ
+        if pending_del_set.contains(norm_path) {
+            continue;
+        }
         if !rmeta.is_dir && now_sec.saturating_sub(rmeta.mtime_sec) < quiet_sec {
             report.skipped_quiet.push(norm_path.clone());
             continue;
@@ -161,14 +194,12 @@ pub fn reconcile<R: RemoteStorage>(
                     is_dir: local.is_dir,
                 };
                 if local_meta.matches_within(rmeta, MTIME_TOLERANCE_SEC) {
-                    // Pin済みなのにまだ Placeholder のままなら裏DLリストへ積む
                     if local.is_pinned && !local.is_dir && local.state == FileState::Placeholder {
                         report.pinned_needs_rehydrate.push(norm_path.clone());
                     }
                     continue;
                 }
 
-                // サーバー側更新を検知
                 if local.is_dir || rmeta.is_dir {
                     if !opts.dry_run {
                         let mut updated = local.clone();
@@ -178,7 +209,6 @@ pub fn reconcile<R: RemoteStorage>(
                     continue;
                 }
                 if matches!(local.state, FileState::Dirty | FileState::Syncing) {
-                    // Dirty中はローカル優先（次回Writebackの2段階statで安全に .conflict 解決）
                     continue;
                 }
 
@@ -230,16 +260,30 @@ pub fn reconcile<R: RemoteStorage>(
         }
     }
 
-    // 5. 削除の確定反映
+    // 5. Route A: リモート削除の確定反映 (参照 -> SHAM_trash 退避 -> メイン削除)
     for del_path in delete_candidates {
         report.deleted.push(del_path.clone());
         if !opts.dry_run {
             if let Some(rec) = local_map.get(&del_path) {
                 if let Some(ref uuid) = rec.cache_uuid {
-                    let _ = std::fs::remove_file(cache_dir.join(uuid));
+                    let cache_path = cache_dir.join(uuid);
+                    if let Some(td) = trash_dir {
+                        if cache_path.is_file() {
+                            if let Err(e) = archive_to_trash(td, &del_path, &cache_path, now_sec) {
+                                warn!(path = %del_path, error = %e, "failed to archive remote-deleted file to SHAM_trash");
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_file(&cache_path);
+                } else if !rec.is_dir {
+                    info!(
+                        path = %del_path,
+                        "remote-deleted uncached placeholder; skipping download (recovery via server vfs_recycle)"
+                    );
                 }
             }
             db.delete(&del_path)?;
+            locks.remove_prefix(&del_path);
         }
     }
 

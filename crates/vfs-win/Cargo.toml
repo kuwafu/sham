@@ -5,6 +5,7 @@ edition.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 sync-core = { path = "../sync-core" }
+dashmap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

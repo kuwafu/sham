@@ -14,13 +14,16 @@ use sync_core::guard::filename::sanitize_and_validate;
 use sync_core::guard::ignore::IgnoreMatcher;
 use sync_core::pipeline::hydrate::{available_disk_bytes, hydrate_file};
 use sync_core::pipeline::purge::gc_orphan_remote_tmps;
-use sync_core::pipeline::reconcile::{reconcile, ReconcileOptions, ReconcileReport};
-use sync_core::pipeline::writeback::{writeback_file, WritebackOutcome};
+use sync_core::pipeline::reconcile::{reconcile_with_trash, ReconcileOptions, ReconcileReport};
+use sync_core::pipeline::trash::gc_trash;
+use sync_core::pipeline::writeback::{
+    execute_pending_delete, writeback_file, PendingDeleteOutcome, WritebackOutcome,
+};
 use sync_core::state::lock::PathLockManager;
 use sync_core::state::machine::FileState;
 use sync_core::{FetchContext, RemoteStorage};
-use tokio::sync::broadcast;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -31,6 +34,7 @@ pub struct StatusSnapshot {
     pub dirty_count: usize,
     pub syncing_count: usize,
     pub pinned_count: usize,
+    pub pending_delete_count: usize,
     pub circuit_breaker_tripped: bool,
 }
 
@@ -53,18 +57,24 @@ pub struct DaemonRuntime<R: RemoteStorage + 'static> {
     pub ignore: IgnoreMatcher,
     breaker_tripped: AtomicBool,
     online: AtomicBool,
+    auth_alerted: AtomicBool,
     backoff: Mutex<BackoffController>,
     events_tx: broadcast::Sender<DaemonEvent>,
     writeback_tx: UnboundedSender<String>,
+    delete_tx: UnboundedSender<String>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: Config,
         remote: Arc<R>,
         db: Arc<StateDb>,
         locks: Arc<PathLockManager>,
         writeback_tx: UnboundedSender<String>,
+        delete_tx: UnboundedSender<String>,
+        shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         Self {
@@ -75,9 +85,12 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             ignore: IgnoreMatcher::default(),
             breaker_tripped: AtomicBool::new(false),
             online: AtomicBool::new(true),
+            auth_alerted: AtomicBool::new(false),
             backoff: Mutex::new(BackoffController::default()),
             events_tx,
             writeback_tx,
+            delete_tx,
+            shutdown_tx,
         }
     }
 
@@ -96,12 +109,28 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         self.online.load(Ordering::Relaxed)
     }
 
+    pub fn trigger_shutdown(&self) {
+        info!("shutdown requested via IPC/signal");
+        let _ = self.shutdown_tx.send(true);
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events_tx.subscribe()
     }
 
     pub fn emit(&self, ev: DaemonEvent) {
         let _ = self.events_tx.send(ev);
+    }
+
+    fn maybe_alert_auth_failure(&self, err: &SyncError) {
+        if err.to_string().contains("STATUS_LOGON_FAILURE")
+            && !self.auth_alerted.swap(true, Ordering::Relaxed)
+        {
+            send_alert(
+                "SHAM: SMB 認証エラー",
+                "STATUS_LOGON_FAILURE が発生しました。パスワード環境変数またはサーバー設定を確認してください。",
+            );
+        }
     }
 
     pub fn startup_recover(&self) -> Result<Vec<String>> {
@@ -112,6 +141,13 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 let _ = self.writeback_tx.send(p.clone());
             }
         }
+        self.requeue_all_pending_deletes();
+        let trash_dir = self.config.local.effective_trash_dir();
+        let _ = gc_trash(
+            &trash_dir,
+            self.config.local.trash_retention_days,
+            Self::now_sec(),
+        );
         Ok(rolled)
     }
 
@@ -126,7 +162,17 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         }
     }
 
-    /// ADD-04: TCP 445 事前疎通プローブ (モック時は .simulate_offline の有無で擬似オフライン)
+    pub fn requeue_all_pending_deletes(&self) {
+        if let Ok(dels) = self.db.list_pending_deletes() {
+            if !dels.is_empty() {
+                info!(count = dels.len(), "re-queueing pending remote deletes");
+                for rec in dels {
+                    let _ = self.delete_tx.send(rec.norm_path);
+                }
+            }
+        }
+    }
+
     pub async fn probe_remote(&self) -> bool {
         if let Some(ref mock_root) = self.config.remote.mock_root {
             !mock_root.join(".simulate_offline").exists()
@@ -140,7 +186,6 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         }
     }
 
-    /// 疎通結果を反映し、(現在オンラインか, オフラインから今復帰したか) を返す
     pub fn record_probe_result(&self, reachable: bool) -> (bool, bool) {
         let now = StdInstant::now();
         let mut backoff = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,12 +224,14 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let dirty_count = all.iter().filter(|r| r.state == FileState::Dirty).count();
         let syncing_count = all.iter().filter(|r| r.state == FileState::Syncing).count();
         let pinned_count = all.iter().filter(|r| r.is_pinned).count();
+        let pending_delete_count = self.db.list_pending_deletes()?.len();
         Ok(StatusSnapshot {
             online: self.is_online(),
             total_entries: all.len(),
             dirty_count,
             syncing_count,
             pinned_count,
+            pending_delete_count,
             circuit_breaker_tripped: self.breaker_tripped.load(Ordering::Relaxed),
         })
     }
@@ -203,19 +250,23 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             approve_delete,
         };
         let now = Self::now_sec();
-        let res = reconcile(
+        let trash_dir = self.config.local.effective_trash_dir();
+        let res = reconcile_with_trash(
             self.remote.as_ref(),
             self.db.as_ref(),
             self.locks.as_ref(),
             &self.config.local.cache_dir,
+            Some(&trash_dir),
             &self.ignore,
             &opts,
+            true,
             now,
         );
 
         let report: ReconcileReport = match res {
             Ok(r) => {
                 self.breaker_tripped.store(false, Ordering::Relaxed);
+                self.auth_alerted.store(false, Ordering::Relaxed);
                 r
             }
             Err(SyncError::CircuitBreakerTripped { count, ratio }) => {
@@ -236,10 +287,12 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             }
             Err(SyncError::SentinelMissing) => {
                 self.emit(DaemonEvent::SentinelMissing { ts: now });
-                send_alert("SHAM: 共有ルート異常", "センチネル未検出のため同期を中断しました。");
                 return Err(SyncError::SentinelMissing);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.maybe_alert_auth_failure(&e);
+                return Err(e);
+            }
         };
 
         let mut rehydrated = 0usize;
@@ -272,6 +325,9 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             );
             #[cfg(windows)]
             {
+                for del_path in &report.deleted {
+                    let _ = vfs_win::remove_local_entry(&self.config.local.mount_point, del_path);
+                }
                 let _ = vfs_win::sync_placeholders_from_db(&self.config.local.mount_point, &self.db);
             }
             if !report.added.is_empty() || !report.deleted.is_empty() {
@@ -405,16 +461,26 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         Ok(report.salvaged_files.len())
     }
 
-    /// 定期疎通監視・指数バックオフ復帰即Reconcile・定期Reconcile統合ループ
     pub async fn run_connectivity_and_reconcile_loop(self: Arc<Self>) {
         let interval = Duration::from_secs(self.config.sync.reconcile_interval_sec.max(2));
+        let trash_gc_interval = Duration::from_secs(3600);
         let mut last_reconcile = Instant::now();
+        let mut last_trash_gc = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             tick.tick().await;
 
-            // オフライン中は指数バックオフ待機明けのタイミングでのみ疎通確認
+            if last_trash_gc.elapsed() >= trash_gc_interval {
+                let trash_dir = self.config.local.effective_trash_dir();
+                let days = self.config.local.trash_retention_days;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = gc_trash(&trash_dir, days, Self::now_sec());
+                })
+                .await;
+                last_trash_gc = Instant::now();
+            }
+
             if !self.is_online() && !self.is_backoff_ready() {
                 continue;
             }
@@ -433,6 +499,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                         warn!(error = %e, "reconcile on reconnect failed");
                     }
                     rt_step.requeue_all_dirty();
+                    rt_step.requeue_all_pending_deletes();
                 })
                 .await;
                 last_reconcile = Instant::now();
@@ -452,7 +519,44 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         }
     }
 
-    /// 書き込みデバウンスワーカー
+    /// Route B Step 4: PendingDelete キューを消化してリモート削除を安全に実行するワーカー
+    pub async fn run_delete_worker(self: Arc<Self>, mut rx: UnboundedReceiver<String>) {
+        while let Some(path) = rx.recv().await {
+            if !self.probe_remote().await {
+                self.record_probe_result(false);
+                info!(path = %path, "deferred remote delete while offline; keeping PendingDelete");
+                continue;
+            }
+            self.record_probe_result(true);
+
+            let rt = Arc::clone(&self);
+            let p_clone = path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let Some(rec) = rt.db.get_pending_delete(&p_clone)? else {
+                    return Ok(PendingDeleteOutcome::AlreadyDeleted);
+                };
+                execute_pending_delete(rt.remote.as_ref(), rt.db.as_ref(), &rec)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(PendingDeleteOutcome::AbortedRemoteModified)) => {
+                    let rt_rec = Arc::clone(&self);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = rt_rec.run_reconcile(false, false);
+                    })
+                    .await;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    self.maybe_alert_auth_failure(&e);
+                    warn!(path = %path, error = %e, "pending delete failed; will retry on reconnect");
+                }
+                Err(e) => error!(path = %path, error = %e, "delete worker panicked"),
+            }
+        }
+    }
+
     pub async fn run_writeback_worker(self: Arc<Self>, mut rx: UnboundedReceiver<String>) {
         let debounce = Duration::from_millis(self.config.sync.writeback_debounce_ms);
         let mut pending: HashMap<String, Instant> = HashMap::new();
@@ -479,7 +583,6 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                     for path in ready {
                         pending.remove(&path);
 
-                        // オフライン中なら書戻しせずDirty維持（復帰時に自動再投入）
                         if !self.probe_remote().await {
                             self.record_probe_result(false);
                             info!(path = %path, "deferred writeback while offline; keeping Dirty");
@@ -503,12 +606,18 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                         .await;
 
                         match res {
-                            Ok(Ok(WritebackOutcome::Synced { norm_path, .. })) => {
+                            Ok(Ok(WritebackOutcome::Synced { norm_path, confirmed_meta })) => {
                                 info!(path = %norm_path, "writeback synced");
                                 #[cfg(windows)]
                                 {
-                                    let _ = vfs_win::mark_in_sync(&self.config.local.mount_point, &norm_path, true);
+                                    let _ = vfs_win::mark_in_sync_with_mtime(
+                                        &self.config.local.mount_point,
+                                        &norm_path,
+                                        true,
+                                        Some(confirmed_meta.mtime_sec),
+                                    );
                                 }
+                                let _ = confirmed_meta;
                                 self.emit(DaemonEvent::Synced {
                                     path: norm_path,
                                     ts: Self::now_sec(),
@@ -527,6 +636,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                             }
                             Ok(Ok(WritebackOutcome::SkippedNotDirty)) => {}
                             Ok(Err(e)) => {
+                                self.maybe_alert_auth_failure(&e);
                                 error!(path = %path, error = %e, "writeback failed");
                             }
                             Err(e) => {

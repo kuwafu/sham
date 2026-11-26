@@ -35,6 +35,7 @@ enum Command {
     Watch,
     ApproveDelete,
     NukeRebuild,
+    Shutdown,
 }
 
 #[cfg(unix)]
@@ -68,6 +69,7 @@ fn main() {
         Command::Watch => json!({ "cmd": "watch" }),
         Command::ApproveDelete => json!({ "cmd": "approve-delete" }),
         Command::NukeRebuild => json!({ "cmd": "nuke-rebuild" }),
+        Command::Shutdown => json!({ "cmd": "shutdown" }),
     };
 
     let mut stream = match connect_ipc(&cli.socket) {

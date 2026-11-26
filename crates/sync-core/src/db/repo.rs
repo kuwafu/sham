@@ -17,6 +17,16 @@ pub struct FileRecord {
     pub last_accessed_at: i64,
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDeleteRecord {
+    pub norm_path: String,
+    pub is_dir: bool,
+    pub base_size: u64,
+    pub base_mtime: i64,
+    pub queued_at: i64,
+}
+
 pub struct StateDb {
     conn: Mutex<Connection>,
 }
@@ -30,6 +40,15 @@ impl StateDb {
         }
         let conn = Connection::open(path)?;
         init_connection(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_deletes (
+                norm_path TEXT PRIMARY KEY,
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                base_size INTEGER NOT NULL DEFAULT 0,
+                base_mtime INTEGER NOT NULL DEFAULT 0,
+                queued_at INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -38,6 +57,15 @@ impl StateDb {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         init_connection(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_deletes (
+                norm_path TEXT PRIMARY KEY,
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                base_size INTEGER NOT NULL DEFAULT 0,
+                base_mtime INTEGER NOT NULL DEFAULT 0,
+                queued_at INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -236,6 +264,94 @@ impl StateDb {
             .query_map([], Self::map_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn delete_prefix(&self, norm_path: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let like_pat = format!("{}/%", norm_path.trim_end_matches('/'));
+        let affected = conn.execute(
+            "DELETE FROM entries WHERE norm_path = ?1 OR norm_path LIKE ?2",
+            params![norm_path, like_pat],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn enqueue_pending_delete(&self, rec: &PendingDeleteRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO pending_deletes (norm_path, is_dir, base_size, base_mtime, queued_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(norm_path) DO UPDATE SET
+                is_dir = excluded.is_dir,
+                base_size = excluded.base_size,
+                base_mtime = excluded.base_mtime,
+                queued_at = excluded.queued_at",
+            params![
+                rec.norm_path,
+                rec.is_dir as i64,
+                rec.base_size as i64,
+                rec.base_mtime,
+                rec.queued_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_pending_delete(&self, norm_path: &str) -> Result<Option<PendingDeleteRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT norm_path, is_dir, base_size, base_mtime, queued_at
+             FROM pending_deletes WHERE norm_path = ?1",
+        )?;
+        let res = stmt
+            .query_row(params![norm_path], |row| {
+                let sz: i64 = row.get(2)?;
+                Ok(PendingDeleteRecord {
+                    norm_path: row.get(0)?,
+                    is_dir: row.get::<_, i64>(1)? != 0,
+                    base_size: sz.max(0) as u64,
+                    base_mtime: row.get(3)?,
+                    queued_at: row.get(4)?,
+                })
+            })
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn remove_pending_delete(&self, norm_path: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let affected = conn.execute(
+            "DELETE FROM pending_deletes WHERE norm_path = ?1",
+            params![norm_path],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn list_pending_deletes(&self) -> Result<Vec<PendingDeleteRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT norm_path, is_dir, base_size, base_mtime, queued_at
+             FROM pending_deletes ORDER BY queued_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let sz: i64 = row.get(2)?;
+                Ok(PendingDeleteRecord {
+                    norm_path: row.get(0)?,
+                    is_dir: row.get::<_, i64>(1)? != 0,
+                    base_size: sz.max(0) as u64,
+                    base_mtime: row.get(3)?,
+                    queued_at: row.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn wal_checkpoint(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 }
 

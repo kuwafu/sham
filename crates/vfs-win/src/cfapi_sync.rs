@@ -1,21 +1,23 @@
 use crate::callbacks::{
     cb_cancel_fetch_data, cb_close_completion, cb_fetch_data, cb_notify_delete, cb_notify_rename,
-    CallbackContext,
+    CallbackContext, CandidateEdit,
 };
+use dashmap::DashMap;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sync_core::db::repo::{FileRecord, StateDb};
 use sync_core::error::{Result, SyncError};
 use sync_core::guard::filename::sanitize_and_validate;
 use sync_core::guard::ignore::IgnoreMatcher;
-use sync_core::state::lock::PathLockManager;
+use sync_core::state::lock::{EntryRuntimeState, PathLockManager};
 use sync_core::state::machine::FileState;
 use sync_core::RemoteStorage;
 use tokio::sync::mpsc::UnboundedSender;
@@ -24,33 +26,52 @@ use uuid::Uuid;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
-    CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder, CfDisconnectSyncRoot,
-    CfRegisterSyncRoot, CfSetInSyncState, CfSetPinState, CF_CALLBACK_REGISTRATION,
-    CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE,
-    CF_CALLBACK_TYPE_NOTIFY_DELETE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
-    CF_CALLBACK_TYPE_NOTIFY_RENAME, CF_CONNECTION_KEY,
-    CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
-    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE,
-    CF_FS_METADATA, CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+    CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
+    CfDisconnectSyncRoot, CfRegisterSyncRoot, CfSetInSyncState, CfSetPinState,
+    CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
+    CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE,
+    CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_RENAME,
+    CF_CONNECTION_KEY, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
+    CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
+    CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
     CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
     CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED, CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
     CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PIN_STATE_PINNED,
     CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
-    CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY,
-    CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE,
-    CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+    CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+    CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
+    CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
+    CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES,
+    CF_SYNC_REGISTRATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 
-/// SHAM 固定 Provider GUID
 const SHAM_PROVIDER_GUID: GUID = GUID::from_u128(0x5348_414D_5359_4E43_524F_4F54_0000_0001);
-/// Windows FILETIME (1601-01-01) と Unix Epoch (1970-01-01) の秒差
 const WINDOWS_EPOCH_DIFF_SEC: i64 = 11_644_473_600;
+const MTIME_TOLERANCE_SEC: i64 = 2;
+
+static INTERNAL_DELETES: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+
+fn internal_deletes() -> &'static DashMap<String, Instant> {
+    INTERNAL_DELETES.get_or_init(DashMap::new)
+}
+
+pub fn mark_internal_delete(norm_path: &str) {
+    internal_deletes().insert(norm_path.to_string(), Instant::now());
+}
+
+pub fn take_internal_delete(norm_path: &str) -> bool {
+    if let Some((_, ts)) = internal_deletes().remove(norm_path) {
+        return ts.elapsed() < Duration::from_secs(10);
+    }
+    false
+}
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
@@ -103,7 +124,6 @@ fn drop_typed_ctx<R: RemoteStorage + 'static>(ptr: *mut c_void) {
     }
 }
 
-/// Hydration Storm 防御①: SyncRoot へ FILE_ATTRIBUTE_NOT_CONTENT_INDEXED を付与
 fn mark_not_content_indexed(dir: &Path) {
     let wide = path_to_wide_null(dir);
     unsafe {
@@ -120,7 +140,6 @@ fn mark_not_content_indexed(dir: &Path) {
     }
 }
 
-/// Windows Cloud Filter API SyncRoot 登録・接続・プレースホルダー同期・変更監視を一括起動
 #[allow(clippy::too_many_arguments)]
 pub fn mount_cfapi<R: RemoteStorage + 'static>(
     sync_root: &Path,
@@ -128,18 +147,22 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     db: Arc<StateDb>,
     locks: Arc<PathLockManager>,
     cache_dir: PathBuf,
+    trash_dir: PathBuf,
     min_free_bytes: u64,
+    writeback_debounce_ms: u64,
     writeback_tx: UnboundedSender<String>,
+    delete_tx: UnboundedSender<String>,
     hydrated_tx: UnboundedSender<String>,
 ) -> Result<CfapiSession> {
     fs::create_dir_all(sync_root)?;
     fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(&trash_dir)?;
 
     mark_not_content_indexed(sync_root);
 
     let root_wide = path_to_wide_null(sync_root);
     let provider_name = to_wide_null("SHAM");
-    let provider_ver = to_wide_null("0.1.0");
+    let provider_ver = to_wide_null("1.0.0");
     let root_id = b"SHAM_SYNC_ROOT_V1";
 
     let sync_reg = CF_SYNC_REGISTRATION {
@@ -179,15 +202,23 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
         .map_err(|e| SyncError::Io(std::io::Error::other(format!("CfRegisterSyncRoot: {e}"))))?;
     }
 
+    let candidate_edits: Arc<DashMap<String, CandidateEdit>> = Arc::new(DashMap::new());
+    let active_fetches: Arc<DashMap<i64, Arc<AtomicBool>>> = Arc::new(DashMap::new());
+
     let ctx = Box::new(CallbackContext {
         sync_root: sync_root.to_path_buf(),
         remote,
         db: Arc::clone(&db),
         locks: Arc::clone(&locks),
         cache_dir: cache_dir.clone(),
+        trash_dir,
         min_free_bytes,
         writeback_tx: writeback_tx.clone(),
+        delete_tx,
         hydrated_tx,
+        active_fetches,
+        candidate_edits: Arc::clone(&candidate_edits),
+        ignore: IgnoreMatcher::default(),
     });
     let ctx_raw = Box::into_raw(ctx) as *mut c_void;
 
@@ -252,6 +283,8 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
         db,
         locks,
         writeback_tx,
+        candidate_edits,
+        Duration::from_millis(writeback_debounce_ms.max(400)),
         Arc::clone(&stop_watcher),
     );
 
@@ -263,12 +296,33 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     })
 }
 
+/// リモート削除確定時にメイン SyncRoot 上のプレースホルダー / キャッシュ実体を削除する
+pub fn remove_local_entry(sync_root: &Path, norm_path: &str) -> Result<()> {
+    let full = sync_root.join(norm_path.replace('/', "\\"));
+    if !full.exists() {
+        return Ok(());
+    }
+    mark_internal_delete(norm_path);
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&full, perms);
+        }
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(&full);
+        } else {
+            let _ = fs::remove_file(&full);
+        }
+    }
+    Ok(())
+}
+
 /// StateDb の一覧を SyncRoot 配下の 0バイト cfapi プレースホルダーへ反映する
 pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize> {
     let entries = db.list_all()?;
     let mut created = 0usize;
 
-    // 1. 先にディレクトリ階層をルート側から順にプレースホルダーとして作成
     let mut dirs: Vec<_> = entries.iter().filter(|e| e.is_dir).collect();
     dirs.sort_by_key(|e| e.norm_path.len());
     for d in dirs {
@@ -277,7 +331,6 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
         }
     }
 
-    // 2. ファイルのプレースホルダー作成
     for f in entries.iter().filter(|e| !e.is_dir) {
         if matches!(f.state, FileState::Dirty | FileState::Syncing) {
             continue;
@@ -310,7 +363,6 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
     Ok(created)
 }
 
-/// ルートから指定の相対ディレクトリまでの全階層を cfapi プレースホルダーディレクトリとして保証する
 fn ensure_placeholder_dirs(sync_root: &Path, dir_norm_path: &str, mtime_sec: i64) -> Result<bool> {
     let mut any_created = false;
     let mut cur_dir = sync_root.to_path_buf();
@@ -393,6 +445,29 @@ fn create_single_placeholder(
     Ok(())
 }
 
+fn convert_dir_to_placeholder(full_path: &Path, norm_path: &str) -> Result<()> {
+    let handle = open_cf_handle(full_path)?;
+    let id_bytes = norm_path.as_bytes();
+    let res = unsafe {
+        CfConvertToPlaceholder(
+            handle,
+            Some(id_bytes.as_ptr() as *const c_void),
+            id_bytes.len() as u32,
+            CF_CONVERT_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res.map_err(|e| {
+        SyncError::Io(std::io::Error::other(format!(
+            "CfConvertToPlaceholder({norm_path}): {e}"
+        )))
+    })
+}
+
 fn open_cf_handle(full_path: &Path) -> Result<HANDLE> {
     let wide = path_to_wide_null(full_path);
     unsafe {
@@ -409,7 +484,6 @@ fn open_cf_handle(full_path: &Path) -> Result<HANDLE> {
     }
 }
 
-/// Explorer の緑チェック (Pinned) / 通常 (Unpinned) 状態を反映
 pub fn set_pin_state(sync_root: &Path, norm_path: &str, pinned: bool) -> Result<()> {
     let full = sync_root.join(norm_path.replace('/', "\\"));
     if !full.exists() {
@@ -428,7 +502,6 @@ pub fn set_pin_state(sync_root: &Path, norm_path: &str, pinned: bool) -> Result<
     res.map_err(|e| SyncError::Io(std::io::Error::other(format!("CfSetPinState: {e}"))))
 }
 
-/// プレースホルダーを雲マーク (0バイト) へ Dehydrate する
 pub fn dehydrate_placeholder(sync_root: &Path, norm_path: &str) -> Result<()> {
     let full = sync_root.join(norm_path.replace('/', "\\"));
     if !full.exists() {
@@ -450,11 +523,28 @@ pub fn dehydrate_placeholder(sync_root: &Path, norm_path: &str) -> Result<()> {
     res.map_err(|e| SyncError::Io(std::io::Error::other(format!("CfDehydratePlaceholder: {e}"))))
 }
 
-/// 書戻し完了後などに InSync 状態を更新する
 pub fn mark_in_sync(sync_root: &Path, norm_path: &str, in_sync: bool) -> Result<()> {
+    mark_in_sync_with_mtime(sync_root, norm_path, in_sync, None)
+}
+
+/// 書戻し完了後にローカル実体の mtime をサーバー確定値へ同期してから InSync 化する (無限ループ防止)
+pub fn mark_in_sync_with_mtime(
+    sync_root: &Path,
+    norm_path: &str,
+    in_sync: bool,
+    confirmed_mtime_sec: Option<i64>,
+) -> Result<()> {
     let full = sync_root.join(norm_path.replace('/', "\\"));
     if !full.exists() {
         return Ok(());
+    }
+    if let Some(sec) = confirmed_mtime_sec {
+        if sec > 0 {
+            if let Ok(f) = OpenOptions::new().write(true).open(&full) {
+                let target_time = UNIX_EPOCH + Duration::from_secs(sec as u64);
+                let _ = f.set_modified(target_time);
+            }
+        }
     }
     let handle = open_cf_handle(&full)?;
     let state = if in_sync {
@@ -469,21 +559,26 @@ pub fn mark_in_sync(sync_root: &Path, norm_path: &str, in_sync: bool) -> Result<
     res.map_err(|e| SyncError::Io(std::io::Error::other(format!("CfSetInSyncState: {e}"))))
 }
 
-/// ローカル新規作成や Office 7段階変態保存 (一時ファイル→リネーム置換) を検知して
-/// キャッシュ退避 + Dirty 登録 + writeback_tx 投入を行うバックグラウンドウォッチャー
+/// 800ms 周期スキャンと CLOSE_COMPLETION を一本化したローカル変更ウォッチャー。
+/// - 共有ロックなし読み取りオープン (FILE_SHARE_READ のみ) 成功
+/// - サイズ / mtime の安定化 (デバウンス経過)
+/// を満たしたファイルのみ Dirty ステージングする。
+#[allow(clippy::too_many_arguments)]
 fn spawn_local_change_watcher(
     sync_root: PathBuf,
     cache_dir: PathBuf,
     db: Arc<StateDb>,
     locks: Arc<PathLockManager>,
     writeback_tx: UnboundedSender<String>,
+    candidate_edits: Arc<DashMap<String, CandidateEdit>>,
+    stabilize_dur: Duration,
     stop: Arc<AtomicBool>,
 ) {
     let _ = thread::Builder::new()
         .name("sham-win-watcher".into())
         .spawn(move || {
             let ignore = IgnoreMatcher::default();
-            let mut seen: HashMap<String, (u64, i64)> = HashMap::new();
+            let mut staged_sig: HashMap<String, (u64, i64)> = HashMap::new();
 
             while !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(800));
@@ -495,7 +590,9 @@ fn spawn_local_change_watcher(
                     &locks,
                     &ignore,
                     &writeback_tx,
-                    &mut seen,
+                    &candidate_edits,
+                    stabilize_dur,
+                    &mut staged_sig,
                 );
             }
         });
@@ -510,7 +607,9 @@ fn scan_dir_for_edits(
     locks: &PathLockManager,
     ignore: &IgnoreMatcher,
     writeback_tx: &UnboundedSender<String>,
-    seen: &mut HashMap<String, (u64, i64)>,
+    candidate_edits: &DashMap<String, CandidateEdit>,
+    stabilize_dur: Duration,
+    staged_sig: &mut HashMap<String, (u64, i64)>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -523,18 +622,7 @@ fn scan_dir_for_edits(
         if meta.file_type().is_symlink() {
             continue;
         }
-        if meta.is_dir() {
-            scan_dir_for_edits(root, &path, cache_dir, db, locks, ignore, writeback_tx, seen);
-            continue;
-        }
-        // オフラインプレースホルダーは読まずにスキップし、Hydration Storm を誘発させない
-        use std::os::windows::fs::MetadataExt;
         let attrs = meta.file_attributes();
-        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-        if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0 {
-            continue;
-        }
 
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
@@ -547,6 +635,59 @@ fn scan_dir_for_edits(
             continue;
         }
 
+        if meta.is_dir() {
+            // ローカル作成フォルダを CfConvertToPlaceholder でプレースホルダーディレクトリ化
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+                if let Err(e) = convert_dir_to_placeholder(&path, &norm) {
+                    debug!(path = %norm, error = %e, "CfConvertToPlaceholder on local dir skipped");
+                } else {
+                    let mtime_sec = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let _ = db.upsert(&FileRecord {
+                        norm_path: norm.clone(),
+                        is_dir: true,
+                        cache_uuid: None,
+                        state: FileState::Placeholder,
+                        is_pinned: false,
+                        remote_size: 0,
+                        remote_mtime: mtime_sec,
+                        last_accessed_at: mtime_sec,
+                    });
+                    locks.upsert(
+                        norm.clone(),
+                        EntryRuntimeState {
+                            state: FileState::Placeholder,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            scan_dir_for_edits(
+                root,
+                &path,
+                cache_dir,
+                db,
+                locks,
+                ignore,
+                writeback_tx,
+                candidate_edits,
+                stabilize_dur,
+                staged_sig,
+            );
+            continue;
+        }
+
+        // オフラインプレースホルダーは読まずにスキップ (Hydration Storm 防止)
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0 {
+            continue;
+        }
+
         let size = meta.len();
         let mtime_sec = meta
             .modified()
@@ -555,44 +696,83 @@ fn scan_dir_for_edits(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        if seen.get(&norm) == Some(&(size, mtime_sec)) {
-            continue;
-        }
-
         let needs_upload = match db.get(&norm) {
             Ok(Some(rec)) => {
-                rec.state != FileState::Syncing
-                    && (rec.remote_size != size || rec.remote_mtime != mtime_sec)
+                if matches!(rec.state, FileState::Syncing | FileState::Dirty) {
+                    false
+                } else {
+                    rec.remote_size != size
+                        || (rec.remote_mtime - mtime_sec).abs() > MTIME_TOLERANCE_SEC
+                }
             }
             Ok(None) => true,
             Err(_) => false,
         };
 
-        if needs_upload {
-            if let Err(e) = stage_local_file_dirty(
-                &path,
-                &norm,
-                size,
-                mtime_sec,
-                cache_dir,
-                db,
-                locks,
-                writeback_tx,
-            ) {
-                debug!(path = %norm, error = %e, "deferred staging local edit (file may still be open)");
-                continue;
-            }
+        if !needs_upload {
+            candidate_edits.remove(&norm);
+            staged_sig.insert(norm, (size, mtime_sec));
+            continue;
         }
-        seen.insert(norm, (size, mtime_sec));
+
+        if staged_sig.get(&norm) == Some(&(size, mtime_sec)) {
+            continue;
+        }
+
+        // サイズ・mtime 安定化チェック (デバウンス経過確認)
+        let now = Instant::now();
+        let stable = match candidate_edits.get(&norm) {
+            Some(c) if c.size == size && c.mtime_sec == mtime_sec => {
+                now.duration_since(c.observed_at) >= stabilize_dur
+            }
+            _ => {
+                candidate_edits.insert(
+                    norm.clone(),
+                    CandidateEdit {
+                        size,
+                        mtime_sec,
+                        observed_at: now,
+                    },
+                );
+                false
+            }
+        };
+        if !stable {
+            continue;
+        }
+
+        // 書き込み共有なしの読み取りオープン (FILE_SHARE_READ のみ) で他アプリの書込完了を確認
+        let read_probe = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path);
+        if read_probe.is_err() {
+            debug!(path = %norm, "file still open for writing; deferring dirty staging");
+            continue;
+        }
+        drop(read_probe);
+
+        if let Err(e) = stage_local_file_dirty(
+            &path,
+            &norm,
+            mtime_sec,
+            cache_dir,
+            db,
+            locks,
+            writeback_tx,
+        ) {
+            debug!(path = %norm, error = %e, "deferred staging local edit");
+            continue;
+        }
+        candidate_edits.remove(&norm);
+        staged_sig.insert(norm, (size, mtime_sec));
     }
 }
 
-/// SyncRoot 上の編集済み実体を cache_dir/<uuid> へ退避し Dirty 登録 → 書戻しキューへ投入
 #[allow(clippy::too_many_arguments)]
 pub fn stage_local_file_dirty(
     full_path: &Path,
     norm_path: &str,
-    size: u64,
     mtime_sec: i64,
     cache_dir: &Path,
     db: &StateDb,

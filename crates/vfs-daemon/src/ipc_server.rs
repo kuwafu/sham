@@ -21,6 +21,7 @@ pub enum IpcRequest {
     Watch,
     ApproveDelete,
     NukeRebuild,
+    Shutdown,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,6 +159,10 @@ async fn handle_req<R: RemoteStorage + 'static>(
         IpcRequest::Hold { path } => rt.hold_path(&path, false).map(|_| IpcResponse::ok_val("held")),
         IpcRequest::ReleaseHold { path } => rt.hold_path(&path, true).map(|_| IpcResponse::ok_val("released")),
         IpcRequest::NukeRebuild => rt.nuke_rebuild_salvage().map(|n| IpcResponse::ok_val(serde_json::json!({ "salvaged": n }))),
+        IpcRequest::Shutdown => {
+            rt.trigger_shutdown();
+            Ok(IpcResponse::ok_val("shutting_down"))
+        }
         IpcRequest::Watch => unreachable!(),
     })
     .await;

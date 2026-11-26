@@ -90,6 +90,41 @@ impl PathLockManager {
         }
         Ok(())
     }
+
+    pub fn remove_prefix(&self, norm_target: &str) {
+        let prefix = format!("{}/", norm_target.trim_end_matches('/'));
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.key() == norm_target || e.key().starts_with(&prefix))
+            .map(|e| e.key().clone())
+            .collect();
+        for k in keys {
+            self.entries.remove(&k);
+        }
+    }
+
+    pub fn rename_prefix(&self, old_path: &str, new_path: &str) {
+        let old_prefix = format!("{}/", old_path.trim_end_matches('/'));
+        let new_prefix = format!("{}/", new_path.trim_end_matches('/'));
+        let pairs: Vec<(String, EntryRuntimeState)> = self
+            .entries
+            .iter()
+            .filter(|e| e.key() == old_path || e.key().starts_with(&old_prefix))
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        for (k, v) in pairs {
+            self.entries.remove(&k);
+            let updated = if k == old_path {
+                new_path.to_string()
+            } else if let Some(rest) = k.strip_prefix(&old_prefix) {
+                format!("{new_prefix}{rest}")
+            } else {
+                continue;
+            };
+            self.entries.insert(updated, v);
+        }
+    }
 }
 
 #[cfg(test)]
