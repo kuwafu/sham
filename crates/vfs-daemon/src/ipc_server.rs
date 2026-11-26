@@ -3,8 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use sync_core::RemoteStorage;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, info};
 
@@ -50,10 +49,57 @@ impl IpcResponse {
     }
 }
 
+async fn handle_stream<S, R>(stream: S, rt: Arc<DaemonRuntime<R>>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: RemoteStorage + 'static,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut lines = BufReader::new(reader).lines();
+    if let Ok(Some(line)) = lines.next_line().await {
+        match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(IpcRequest::Watch) => {
+                let mut rx = rt.subscribe_events();
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if let Ok(mut out) = serde_json::to_string(&ev) {
+                                out.push('\n');
+                                if writer.write_all(out.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+            Ok(req) => {
+                let resp = handle_req(req, rt).await;
+                if let Ok(mut out) = serde_json::to_string(&resp) {
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes()).await;
+                }
+            }
+            Err(e) => {
+                let resp = IpcResponse::err_msg(format!("invalid json request: {e}"));
+                if let Ok(mut out) = serde_json::to_string(&resp) {
+                    out.push('\n');
+                    let _ = writer.write_all(out.as_bytes()).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 pub async fn serve_ipc<R: RemoteStorage + 'static>(
     socket_path: &Path,
     rt: Arc<DaemonRuntime<R>>,
 ) -> std::io::Result<()> {
+    use tokio::net::UnixListener;
+
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -61,49 +107,38 @@ pub async fn serve_ipc<R: RemoteStorage + 'static>(
         let _ = std::fs::remove_file(socket_path);
     }
     let listener = UnixListener::bind(socket_path)?;
-    info!(socket = %socket_path.display(), "IPC server listening");
+    info!(socket = %socket_path.display(), "IPC Unix socket server listening");
 
     loop {
         let (stream, _) = listener.accept().await?;
         let rt_clone = Arc::clone(&rt);
         tokio::spawn(async move {
-            let (reader, mut writer) = stream.into_split();
-            let mut lines = BufReader::new(reader).lines();
-            if let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<IpcRequest>(&line) {
-                    Ok(IpcRequest::Watch) => {
-                        let mut rx = rt_clone.subscribe_events();
-                        loop {
-                            match rx.recv().await {
-                                Ok(ev) => {
-                                    if let Ok(mut out) = serde_json::to_string(&ev) {
-                                        out.push('\n');
-                                        if writer.write_all(out.as_bytes()).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(RecvError::Lagged(_)) => continue,
-                                Err(RecvError::Closed) => break,
-                            }
-                        }
-                    }
-                    Ok(req) => {
-                        let resp = handle_req(req, rt_clone).await;
-                        if let Ok(mut out) = serde_json::to_string(&resp) {
-                            out.push('\n');
-                            let _ = writer.write_all(out.as_bytes()).await;
-                        }
-                    }
-                    Err(e) => {
-                        let resp = IpcResponse::err_msg(format!("invalid json request: {e}"));
-                        if let Ok(mut out) = serde_json::to_string(&resp) {
-                            out.push('\n');
-                            let _ = writer.write_all(out.as_bytes()).await;
-                        }
-                    }
-                }
-            }
+            handle_stream(stream, rt_clone).await;
+        });
+    }
+}
+
+#[cfg(windows)]
+pub async fn serve_ipc<R: RemoteStorage + 'static>(
+    socket_path: &Path,
+    rt: Arc<DaemonRuntime<R>>,
+) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pipe_name = socket_path.to_string_lossy().to_string();
+    info!(pipe = %pipe_name, "IPC Windows Named Pipe server listening");
+
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
+
+    loop {
+        server.connect().await?;
+        let connected = server;
+        server = ServerOptions::new().create(&pipe_name)?;
+        let rt_clone = Arc::clone(&rt);
+        tokio::spawn(async move {
+            handle_stream(connected, rt_clone).await;
         });
     }
 }

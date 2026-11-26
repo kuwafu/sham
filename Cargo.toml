@@ -31,3 +31,4 @@ smb2 = "0.43.1"
 # Phase実装時に有効化:
 rusqlite = { version = "0.32", features = ["bundled"] }
 # windows = { version = "0.58", features = ["Win32_Storage_CloudFilters"] }
+windows = "0.62.2"

@@ -118,6 +118,28 @@ async fn main() {
         }
     };
 
+    // Windows Cloud Filter API (cfapi) SyncRoot 登録・接続
+    #[cfg(windows)]
+    let _cfapi_session = match vfs_win::mount_cfapi(
+        &config.local.mount_point,
+        Arc::clone(&remote),
+        Arc::clone(&db),
+        Arc::clone(&locks),
+        config.local.cache_dir.clone(),
+        rt.min_free_bytes(),
+        wb_tx,
+        hyd_tx,
+    ) {
+        Ok(sess) => {
+            info!(mount = %config.local.mount_point.display(), "SHAM Windows cfapi SyncRoot mounted");
+            sess
+        }
+        Err(e) => {
+            error!(error = %e, "failed to mount Windows cfapi SyncRoot");
+            std::process::exit(1);
+        }
+    };
+
     // FUSE側 Hydrate 完了をイベントバスへ転送
     {
         let rt_hyd = Arc::clone(&rt);
@@ -162,5 +184,6 @@ async fn main() {
     info!("shamd is running. Press Ctrl+C to unmount cleanly.");
     let _ = tokio::signal::ctrl_c().await;
     info!("shutting down shamd and unmounting FUSE...");
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&config.ipc.socket_path);
 }

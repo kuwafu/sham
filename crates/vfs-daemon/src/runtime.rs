@@ -270,6 +270,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 now,
                 self.config.sync.orphan_tmp_gc_sec,
             );
+            #[cfg(windows)]
+            {
+                let _ = vfs_win::sync_placeholders_from_db(&self.config.local.mount_point, &self.db);
+            }
             if !report.added.is_empty() || !report.deleted.is_empty() {
                 self.emit(DaemonEvent::Reconciled {
                     added: report.added.len(),
@@ -297,6 +301,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let mut rt = self.locks.get(&norm).unwrap_or_default();
         rt.is_pinned = pinned;
         self.locks.upsert(norm.clone(), rt);
+        #[cfg(windows)]
+        {
+            let _ = vfs_win::set_pin_state(&self.config.local.mount_point, &norm, pinned);
+        }
         if pinned {
             let h = hydrate_file(
                 self.remote.as_ref(),
@@ -356,6 +364,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 self.db.set_state(&norm, FileState::PendingDehydrate)?;
                 return Ok(());
             }
+        }
+        #[cfg(windows)]
+        {
+            vfs_win::dehydrate_placeholder(&self.config.local.mount_point, &norm)?;
         }
         if let Some(ref uuid) = rec.cache_uuid {
             let _ = std::fs::remove_file(self.config.local.cache_dir.join(uuid));
@@ -493,6 +505,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                         match res {
                             Ok(Ok(WritebackOutcome::Synced { norm_path, .. })) => {
                                 info!(path = %norm_path, "writeback synced");
+                                #[cfg(windows)]
+                                {
+                                    let _ = vfs_win::mark_in_sync(&self.config.local.mount_point, &norm_path, true);
+                                }
                                 self.emit(DaemonEvent::Synced {
                                     path: norm_path,
                                     ts: Self::now_sec(),

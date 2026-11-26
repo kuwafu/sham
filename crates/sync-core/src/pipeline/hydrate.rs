@@ -31,10 +31,36 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn available_disk_bytes(path: &Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut target = path.to_path_buf();
+    while !target.exists() {
+        if !target.pop() {
+            break;
+        }
+    }
+    let wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail: u64 = 0;
+    unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None)
+            .map_err(|e| SyncError::Io(std::io::Error::other(format!("GetDiskFreeSpaceExW: {e}"))))?;
+    }
+    Ok(free_avail)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn available_disk_bytes(_path: &Path) -> Result<u64> {
     Ok(u64::MAX)
 }
+
 
 #[derive(Debug, Clone)]
 pub struct HydrateResult {

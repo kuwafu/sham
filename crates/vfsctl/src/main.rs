@@ -1,13 +1,17 @@
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+const DEFAULT_SOCKET: &str = "/tmp/sham-demo/sham.sock";
+#[cfg(windows)]
+const DEFAULT_SOCKET: &str = r"\\.\pipe\sham";
 
 #[derive(Debug, Parser)]
 #[command(name = "shamctl", about = "Control CLI for shamd")]
 struct Cli {
-    #[arg(long, env = "SHAM_SOCKET", default_value = "/tmp/sham-demo/sham.sock")]
+    #[arg(long, env = "SHAM_SOCKET", default_value = DEFAULT_SOCKET)]
     socket: PathBuf,
     #[arg(long)]
     json: bool,
@@ -33,6 +37,21 @@ enum Command {
     NukeRebuild,
 }
 
+#[cfg(unix)]
+fn connect_ipc(path: &Path) -> std::io::Result<Box<dyn ReadWrite>> {
+    let s = std::os::unix::net::UnixStream::connect(path)?;
+    Ok(Box::new(s))
+}
+
+#[cfg(windows)]
+fn connect_ipc(path: &Path) -> std::io::Result<Box<dyn ReadWrite>> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    Ok(Box::new(f))
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
 fn main() {
     let cli = Cli::parse();
     let is_watch = matches!(cli.command, Command::Watch);
@@ -51,7 +70,7 @@ fn main() {
         Command::NukeRebuild => json!({ "cmd": "nuke-rebuild" }),
     };
 
-    let mut stream = match UnixStream::connect(&cli.socket) {
+    let mut stream = match connect_ipc(&cli.socket) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("failed to connect to {}: {e}", cli.socket.display());
@@ -64,6 +83,7 @@ fn main() {
         eprintln!("write failed: {e}");
         std::process::exit(1);
     }
+    let _ = stream.flush();
 
     let mut reader = BufReader::new(stream);
     if is_watch {
