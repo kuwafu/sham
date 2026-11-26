@@ -278,20 +278,23 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
         }
     }
 
-    // 2. ファイルのプレースホルダー作成 (fs::create_dir_all は絶対に使わず、親もプレースホルダーで作る)
+    // 2. ファイルのプレースホルダー作成
     for f in entries.iter().filter(|e| !e.is_dir) {
         if matches!(f.state, FileState::Dirty | FileState::Syncing) {
             continue;
         }
-        if let Some((parent_norm, _)) = f.norm_path.rsplit_once('/') {
-            let _ = ensure_placeholder_dirs(sync_root, parent_norm, f.remote_mtime);
-        }
-        let win_rel = f.norm_path.replace('/', "\\");
-        let full = sync_root.join(&win_rel);
+        let (parent_dir, file_name) = match f.norm_path.rsplit_once('/') {
+            Some((parent_norm, name)) => {
+                let _ = ensure_placeholder_dirs(sync_root, parent_norm, f.remote_mtime);
+                (sync_root.join(parent_norm.replace('/', "\\")), name)
+            }
+            None => (sync_root.to_path_buf(), f.norm_path.as_str()),
+        };
+        let full = parent_dir.join(file_name);
         if !full.exists() {
             if let Err(e) = create_single_placeholder(
-                sync_root,
-                &win_rel,
+                &parent_dir,
+                file_name,
                 &f.norm_path,
                 f.remote_size,
                 f.remote_mtime,
@@ -311,32 +314,33 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
 /// ルートから指定の相対ディレクトリまでの全階層を cfapi プレースホルダーディレクトリとして保証する
 fn ensure_placeholder_dirs(sync_root: &Path, dir_norm_path: &str, mtime_sec: i64) -> Result<bool> {
     let mut any_created = false;
+    let mut cur_dir = sync_root.to_path_buf();
     let mut cur_norm = String::new();
     for seg in dir_norm_path.split('/').filter(|s| !s.is_empty()) {
         if !cur_norm.is_empty() {
             cur_norm.push('/');
         }
         cur_norm.push_str(seg);
-        let win_rel = cur_norm.replace('/', "\\");
-        let full = sync_root.join(&win_rel);
-        if !full.exists() {
-            create_single_placeholder(sync_root, &win_rel, &cur_norm, 0, mtime_sec, true)?;
+        let next_dir = cur_dir.join(seg);
+        if !next_dir.exists() {
+            create_single_placeholder(&cur_dir, seg, &cur_norm, 0, mtime_sec, true)?;
             any_created = true;
         }
+        cur_dir = next_dir;
     }
     Ok(any_created)
 }
 
 fn create_single_placeholder(
-    sync_root: &Path,
-    win_rel: &str,
+    base_dir: &Path,
+    entry_name: &str,
     norm_path: &str,
     size: u64,
     mtime_sec: i64,
     is_dir: bool,
 ) -> Result<()> {
-    let root_wide = path_to_wide_null(sync_root);
-    let rel_wide = to_wide_null(win_rel);
+    let base_wide = path_to_wide_null(base_dir);
+    let name_wide = to_wide_null(entry_name);
     let id_bytes = norm_path.as_bytes();
     let ft = unix_sec_to_filetime(mtime_sec);
 
@@ -354,7 +358,7 @@ fn create_single_placeholder(
     };
 
     let mut info = [CF_PLACEHOLDER_CREATE_INFO {
-        RelativeFileName: PCWSTR(rel_wide.as_ptr()),
+        RelativeFileName: PCWSTR(name_wide.as_ptr()),
         FsMetadata: CF_FS_METADATA {
             BasicInfo: FILE_BASIC_INFO {
                 CreationTime: ft,
@@ -375,14 +379,14 @@ fn create_single_placeholder(
     let mut processed: u32 = 0;
     unsafe {
         CfCreatePlaceholders(
-            PCWSTR(root_wide.as_ptr()),
+            PCWSTR(base_wide.as_ptr()),
             &mut info,
             CF_CREATE_FLAG_NONE,
             Some(&mut processed),
         )
         .map_err(|e| {
             SyncError::Io(std::io::Error::other(format!(
-                "CfCreatePlaceholders({win_rel}): {e} (entry_hr={:?})",
+                "CfCreatePlaceholders({norm_path}): {e} (entry_hr={:?})",
                 info[0].Result
             )))
         })?;
