@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sync_core::db::repo::StateDb;
+use sync_core::db::repo::{FileRecord, StateDb};
 use sync_core::error::{Result, SyncError};
 use sync_core::guard::filename::sanitize_and_validate;
-use sync_core::guard::ignore::{EntryKind, IgnoreMatcher};
+use sync_core::guard::ignore::IgnoreMatcher;
 use sync_core::state::lock::PathLockManager;
 use sync_core::state::machine::FileState;
 use sync_core::RemoteStorage;
@@ -80,7 +80,6 @@ pub struct CfapiSession {
     stop_watcher: Arc<AtomicBool>,
 }
 
-// CfDisconnectSyncRoot は別スレッドからの解放を許容する
 unsafe impl Send for CfapiSession {}
 unsafe impl Sync for CfapiSession {}
 
@@ -123,6 +122,7 @@ fn mark_not_content_indexed(dir: &Path) {
 }
 
 /// Windows Cloud Filter API SyncRoot 登録・接続・プレースホルダー同期・変更監視を一括起動
+#[allow(clippy::too_many_arguments)]
 pub fn mount_cfapi<R: RemoteStorage + 'static>(
     sync_root: &Path,
     remote: Arc<R>,
@@ -136,7 +136,6 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     fs::create_dir_all(sync_root)?;
     fs::create_dir_all(&cache_dir)?;
 
-    // Hydration Storm 防御①: Windows Search 等の自動インデックス対象から除外
     mark_not_content_indexed(sync_root);
 
     let root_wide = path_to_wide_null(sync_root);
@@ -144,7 +143,7 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     let provider_ver = to_wide_null("0.1.0");
     let root_id = b"SHAM_SYNC_ROOT_V1";
 
-    let reg = CF_SYNC_REGISTRATION {
+    let sync_reg = CF_SYNC_REGISTRATION {
         StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
         ProviderName: PCWSTR(provider_name.as_ptr()),
         ProviderVersion: PCWSTR(provider_ver.as_ptr()),
@@ -174,8 +173,8 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     unsafe {
         CfRegisterSyncRoot(
             PCWSTR(root_wide.as_ptr()),
-            ®,
-            &policies,
+            &sync_reg as *const CF_SYNC_REGISTRATION,
+            &policies as *const CF_SYNC_POLICIES,
             CF_REGISTER_FLAG_UPDATE,
         )
         .map_err(|e| SyncError::Io(std::io::Error::other(format!("CfRegisterSyncRoot: {e}"))))?;
@@ -243,12 +242,10 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
 
     info!(sync_root = %sync_root.display(), "connected Windows cfapi SyncRoot");
 
-    // 初期プレースホルダーを DB から SyncRoot へ反映
     if let Err(e) = sync_placeholders_from_db(sync_root, &db) {
         warn!(error = %e, "initial placeholder sync had errors");
     }
 
-    // 新規作成ファイル・Office 7段階変態保存を拾う軽量ローカル変更スキャナ
     let stop_watcher = Arc::new(AtomicBool::new(false));
     spawn_local_change_watcher(
         sync_root.to_path_buf(),
@@ -272,19 +269,24 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
     let entries = db.list_all()?;
     let mut created = 0usize;
 
-    // 1. 先にディレクトリ階層を作る
     let mut dirs: Vec<_> = entries.iter().filter(|e| e.is_dir).collect();
     dirs.sort_by_key(|e| e.norm_path.len());
     for d in dirs {
         let win_rel = d.norm_path.replace('/', "\\");
         let full = sync_root.join(&win_rel);
         if !full.exists() {
-            let _ = create_single_placeholder(sync_root, &win_rel, &d.norm_path, 0, d.base_mtime_sec, true);
+            let _ = create_single_placeholder(
+                sync_root,
+                &win_rel,
+                &d.norm_path,
+                0,
+                d.remote_mtime,
+                true,
+            );
             created += 1;
         }
     }
 
-    // 2. ファイルのプレースホルダー作成（既存かつ Dirty/Syncing は上書きしない）
     for f in entries.iter().filter(|e| !e.is_dir) {
         if matches!(f.state, FileState::Dirty | FileState::Syncing) {
             continue;
@@ -299,8 +301,8 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
                 sync_root,
                 &win_rel,
                 &f.norm_path,
-                f.base_size,
-                f.base_mtime_sec,
+                f.remote_size,
+                f.remote_mtime,
                 false,
             ) {
                 warn!(path = %f.norm_path, error = %e, "CfCreatePlaceholders failed");
@@ -507,8 +509,7 @@ fn scan_dir_for_edits(
             scan_dir_for_edits(root, &path, cache_dir, db, locks, ignore, writeback_tx, seen);
             continue;
         }
-        // オフラインプレースホルダー (FILE_ATTRIBUTE_OFFLINE = 0x1000 / RECALL_ON_DATA_ACCESS = 0x00400000) は
-        // 読まずにスキップし、Hydration Storm を絶対に誘発させない
+        // オフラインプレースホルダーは読まずにスキップし、Hydration Storm を誘発させない
         use std::os::windows::fs::MetadataExt;
         let attrs = meta.file_attributes();
         const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
@@ -524,7 +525,7 @@ fn scan_dir_for_edits(
         let Ok(norm) = sanitize_and_validate(&rel_str) else {
             continue;
         };
-        if ignore.should_ignore(&norm, EntryKind::RegularFile) {
+        if ignore.is_ignored(&norm) {
             continue;
         }
 
@@ -543,14 +544,23 @@ fn scan_dir_for_edits(
         let needs_upload = match db.get(&norm) {
             Ok(Some(rec)) => {
                 rec.state != FileState::Syncing
-                    && (rec.base_size != size || rec.base_mtime_sec != mtime_sec)
+                    && (rec.remote_size != size || rec.remote_mtime != mtime_sec)
             }
             Ok(None) => true,
             Err(_) => false,
         };
 
         if needs_upload {
-            if let Err(e) = stage_local_file_dirty(&path, &norm, size, mtime_sec, cache_dir, db, locks, writeback_tx) {
+            if let Err(e) = stage_local_file_dirty(
+                &path,
+                &norm,
+                size,
+                mtime_sec,
+                cache_dir,
+                db,
+                locks,
+                writeback_tx,
+            ) {
                 debug!(path = %norm, error = %e, "deferred staging local edit (file may still be open)");
                 continue;
             }
@@ -584,10 +594,22 @@ pub fn stage_local_file_dirty(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(mtime_sec);
 
-    if existing.is_none() {
-        db.upsert_placeholder(norm_path, false, 0, 0, now)?;
-    }
-    db.mark_dirty(norm_path, &cache_uuid, size, mtime_sec)?;
+    let mut rec = existing.unwrap_or(FileRecord {
+        norm_path: norm_path.to_string(),
+        is_dir: false,
+        cache_uuid: None,
+        state: FileState::Dirty,
+        is_pinned: false,
+        remote_size: size,
+        remote_mtime: mtime_sec,
+        last_accessed_at: now,
+    });
+    rec.cache_uuid = Some(cache_uuid);
+    rec.state = FileState::Dirty;
+    rec.remote_size = size;
+    rec.remote_mtime = mtime_sec;
+    rec.last_accessed_at = now;
+    db.upsert(&rec)?;
 
     let mut rt = locks.get(norm_path).unwrap_or_default();
     rt.state = FileState::Dirty;

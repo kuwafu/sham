@@ -24,7 +24,8 @@ use windows::Win32::Storage::CloudFilters::{
     CF_OPERATION_ACK_DELETE_FLAG_NONE, CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO,
     CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_0,
     CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_PARAMETERS_0_7, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-    CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME, CF_OPERATION_TYPE_TRANSFER_DATA,
+    CF_OPERATION_TYPE, CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME,
+    CF_OPERATION_TYPE_TRANSFER_DATA,
 };
 
 /// 4KB アライン保証チャンク (cldflt.sys 要件)
@@ -45,11 +46,13 @@ unsafe fn pcwstr_to_string(p: PCWSTR) -> String {
     if p.0.is_null() {
         return String::new();
     }
-    let mut len = 0usize;
-    while *p.0.add(len) != 0 {
-        len += 1;
+    unsafe {
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
     }
-    String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
 }
 
 unsafe fn extract_norm_path<R: RemoteStorage + 'static>(
@@ -57,22 +60,23 @@ unsafe fn extract_norm_path<R: RemoteStorage + 'static>(
     info: &CF_CALLBACK_INFO,
 ) -> Option<String> {
     if !info.FileIdentity.is_null() && info.FileIdentityLength > 0 {
-        let bytes = std::slice::from_raw_parts(
-            info.FileIdentity as *const u8,
-            info.FileIdentityLength as usize,
-        );
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                info.FileIdentity as *const u8,
+                info.FileIdentityLength as usize,
+            )
+        };
         if let Ok(s) = std::str::from_utf8(bytes) {
             if let Ok(norm) = sanitize_and_validate(s) {
                 return Some(norm);
             }
         }
     }
-    let full = pcwstr_to_string(info.NormalizedPath);
+    let full = unsafe { pcwstr_to_string(info.NormalizedPath) };
     let root_str = ctx.sync_root.to_string_lossy();
     let trimmed = full
         .strip_prefix(root_str.as_ref())
         .or_else(|| {
-            // ボリューム相対パス (例: \Users\...\SyncRoot\foo) の場合
             let tail = root_str.split(':').nth(1).unwrap_or("");
             full.strip_prefix(tail)
         })
@@ -87,14 +91,19 @@ unsafe fn classify_fetch_context(
     info: &CF_CALLBACK_INFO,
     params: &CF_CALLBACK_PARAMETERS,
 ) -> FetchContext {
-    let flags = params.Anonymous.FetchData.Flags;
+    let flags = unsafe { params.Anonymous.FetchData.Flags };
     if flags.contains(CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION) {
         return FetchContext::UserExplicit;
     }
 
     if !info.ProcessInfo.is_null() {
-        let proc_info = &*info.ProcessInfo;
-        let img = pcwstr_to_string(proc_info.ImagePath).to_ascii_lowercase();
+        let (img, priority) = unsafe {
+            let proc_info = &*info.ProcessInfo;
+            (
+                pcwstr_to_string(proc_info.ImagePath).to_ascii_lowercase(),
+                info.PriorityHint,
+            )
+        };
         let blocked_bg = [
             "searchindexer.exe",
             "searchprotocolhost.exe",
@@ -105,18 +114,17 @@ unsafe fn classify_fetch_context(
         ];
         if blocked_bg.iter().any(|b| img.ends_with(b)) {
             debug!(image = %img, "blocked background scanner hydration");
-            return FetchContext::BackgroundIndexer;
+            return FetchContext::BackgroundPrefetch;
         }
-        // Explorer からの非明示・低優先度先読みはサムネイル生成とみなして拒否
-        if img.ends_with("explorer.exe") && info.PriorityHint <= 2 {
-            debug!(image = %img, priority = info.PriorityHint, "blocked Explorer implicit thumbnail hydration");
-            return FetchContext::ImplicitThumbnail;
+        if img.ends_with("explorer.exe") && priority <= 2 {
+            debug!(image = %img, priority, "blocked Explorer implicit thumbnail hydration");
+            return FetchContext::BackgroundPrefetch;
         }
     }
     FetchContext::UserExplicit
 }
 
-fn make_op_info(info: &CF_CALLBACK_INFO, op_type: windows::Win32::Storage::CloudFilters::CF_OPERATION_TYPE) -> CF_OPERATION_INFO {
+fn make_op_info(info: &CF_CALLBACK_INFO, op_type: CF_OPERATION_TYPE) -> CF_OPERATION_INFO {
     CF_OPERATION_INFO {
         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
         Type: op_type,
@@ -152,100 +160,101 @@ unsafe fn send_transfer_chunk(
             },
         },
     };
-    CfExecute(&op_info, &mut op_params)
+    unsafe { CfExecute(&op_info, &mut op_params) }
 }
 
 pub unsafe extern "system" fn cb_fetch_data<R: RemoteStorage + 'static>(
     callback_info: *const CF_CALLBACK_INFO,
     callback_params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    let info = &*callback_info;
-    let params = &*callback_params;
-    let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
+    unsafe {
+        let info = &*callback_info;
+        let params = &*callback_params;
+        let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
 
-    let req_offset = params.Anonymous.FetchData.RequiredFileOffset;
-    let req_len = params.Anonymous.FetchData.RequiredLength;
+        let req_offset = params.Anonymous.FetchData.RequiredFileOffset;
+        let req_len = params.Anonymous.FetchData.RequiredLength;
 
-    let Some(norm_path) = extract_norm_path(ctx, info) else {
-        let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
-        return;
-    };
+        let Some(norm_path) = extract_norm_path(ctx, info) else {
+            let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        };
 
-    let fetch_ctx = classify_fetch_context(info, params);
-    if fetch_ctx != FetchContext::UserExplicit {
-        info!(path = %norm_path, ?fetch_ctx, "rejected implicit/background hydration");
-        let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_REQUEST_ABORTED);
-        return;
-    }
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    let hydrated = match hydrate_file(
-        ctx.remote.as_ref(),
-        ctx.db.as_ref(),
-        ctx.locks.as_ref(),
-        &ctx.cache_dir,
-        &norm_path,
-        FetchContext::UserExplicit,
-        ctx.min_free_bytes,
-        now,
-        available_disk_bytes,
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            warn!(path = %norm_path, error = %e, "cfapi hydrate_file failed");
-            let st = match e {
-                sync_core::error::SyncError::Offline(_) => STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
-                _ => STATUS_CLOUD_FILE_UNSUCCESSFUL,
-            };
-            let _ = send_transfer_chunk(info, req_offset, &[], st);
+        let fetch_ctx = classify_fetch_context(info, params);
+        if fetch_ctx != FetchContext::UserExplicit {
+            info!(path = %norm_path, ?fetch_ctx, "rejected implicit/background hydration");
+            let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_REQUEST_ABORTED);
             return;
         }
-    };
 
-    if !hydrated.already_hydrated {
-        let _ = ctx.hydrated_tx.send(norm_path.clone());
-    }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
 
-    // 256KB (4KBアライン) チャンクでストリーミング転送
-    let Ok(mut file) = File::open(&hydrated.cache_path) else {
-        let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
-        return;
-    };
+        let hydrated = match hydrate_file(
+            ctx.remote.as_ref(),
+            ctx.db.as_ref(),
+            ctx.locks.as_ref(),
+            &ctx.cache_dir,
+            &norm_path,
+            FetchContext::UserExplicit,
+            ctx.min_free_bytes,
+            now,
+            available_disk_bytes,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                warn!(path = %norm_path, error = %e, "cfapi hydrate_file failed");
+                let st = match e {
+                    sync_core::error::SyncError::Offline(_) => STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE,
+                    _ => STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                };
+                let _ = send_transfer_chunk(info, req_offset, &[], st);
+                return;
+            }
+        };
 
-    if file.seek(SeekFrom::Start(req_offset as u64)).is_err() {
-        let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
-        return;
-    }
+        if !hydrated.already_hydrated {
+            let _ = ctx.hydrated_tx.send(norm_path.clone());
+        }
 
-    let total_file_len = hydrated.size as i64;
-    let target_end = (req_offset + req_len).min(total_file_len);
-    let mut cur_offset = req_offset;
-    let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
+        let Ok(mut file) = File::open(&hydrated.cache_path) else {
+            let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        };
 
-    if target_end <= cur_offset {
-        let _ = send_transfer_chunk(info, cur_offset, &[], STATUS_SUCCESS);
-        return;
-    }
+        if file.seek(SeekFrom::Start(req_offset as u64)).is_err() {
+            let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
 
-    while cur_offset < target_end {
-        let want = ((target_end - cur_offset) as usize).min(TRANSFER_CHUNK_BYTES);
-        match file.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Err(e) = send_transfer_chunk(info, cur_offset, &buf[..n], STATUS_SUCCESS) {
-                    warn!(path = %norm_path, error = %e, "CfExecute(TRANSFER_DATA) failed");
+        let total_file_len = hydrated.size as i64;
+        let target_end = (req_offset + req_len).min(total_file_len);
+        let mut cur_offset = req_offset;
+        let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
+
+        if target_end <= cur_offset {
+            let _ = send_transfer_chunk(info, cur_offset, &[], STATUS_SUCCESS);
+            return;
+        }
+
+        while cur_offset < target_end {
+            let want = ((target_end - cur_offset) as usize).min(TRANSFER_CHUNK_BYTES);
+            match file.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = send_transfer_chunk(info, cur_offset, &buf[..n], STATUS_SUCCESS) {
+                        warn!(path = %norm_path, error = %e, "CfExecute(TRANSFER_DATA) failed");
+                        return;
+                    }
+                    cur_offset += n as i64;
+                }
+                Err(e) => {
+                    warn!(path = %norm_path, error = %e, "cache read failed during cfapi transfer");
+                    let _ = send_transfer_chunk(info, cur_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
                     return;
                 }
-                cur_offset += n as i64;
-            }
-            Err(e) => {
-                warn!(path = %norm_path, error = %e, "cache read failed during cfapi transfer");
-                let _ = send_transfer_chunk(info, cur_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
-                return;
             }
         }
     }
@@ -262,114 +271,120 @@ pub unsafe extern "system" fn cb_notify_delete<R: RemoteStorage + 'static>(
     callback_info: *const CF_CALLBACK_INFO,
     _callback_params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    let info = &*callback_info;
-    let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
+    unsafe {
+        let info = &*callback_info;
+        let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
 
-    let status = match extract_norm_path(ctx, info) {
-        Some(norm) => match ctx.locks.check_mutation_allowed(&norm) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(e) => {
-                warn!(path = %norm, error = %e, "blocked cfapi delete due to lock/dirty guard");
-                STATUS_CLOUD_FILE_IN_USE
-            }
-        },
-        None => STATUS_SUCCESS,
-    };
-
-    let op_info = make_op_info(info, CF_OPERATION_TYPE_ACK_DELETE);
-    let mut op_params = CF_OPERATION_PARAMETERS {
-        ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-            + size_of::<CF_OPERATION_PARAMETERS_0_7>()) as u32,
-        Anonymous: CF_OPERATION_PARAMETERS_0 {
-            AckDelete: CF_OPERATION_PARAMETERS_0_7 {
-                Flags: CF_OPERATION_ACK_DELETE_FLAG_NONE,
-                CompletionStatus: status,
+        let status = match extract_norm_path(ctx, info) {
+            Some(norm) => match ctx.locks.check_mutation_allowed(&norm) {
+                Ok(()) => STATUS_SUCCESS,
+                Err(e) => {
+                    warn!(path = %norm, error = %e, "blocked cfapi delete due to lock/dirty guard");
+                    STATUS_CLOUD_FILE_IN_USE
+                }
             },
-        },
-    };
-    let _ = CfExecute(&op_info, &mut op_params);
+            None => STATUS_SUCCESS,
+        };
+
+        let op_info = make_op_info(info, CF_OPERATION_TYPE_ACK_DELETE);
+        let mut op_params = CF_OPERATION_PARAMETERS {
+            ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                + size_of::<CF_OPERATION_PARAMETERS_0_7>()) as u32,
+            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                AckDelete: CF_OPERATION_PARAMETERS_0_7 {
+                    Flags: CF_OPERATION_ACK_DELETE_FLAG_NONE,
+                    CompletionStatus: status,
+                },
+            },
+        };
+        let _ = CfExecute(&op_info, &mut op_params);
+    }
 }
 
 pub unsafe extern "system" fn cb_notify_rename<R: RemoteStorage + 'static>(
     callback_info: *const CF_CALLBACK_INFO,
     _callback_params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    let info = &*callback_info;
-    let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
+    unsafe {
+        let info = &*callback_info;
+        let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
 
-    let status = match extract_norm_path(ctx, info) {
-        Some(norm) => match ctx.locks.check_mutation_allowed(&norm) {
-            Ok(()) => STATUS_SUCCESS,
-            Err(e) => {
-                warn!(path = %norm, error = %e, "blocked cfapi rename due to lock/dirty guard");
-                STATUS_CLOUD_FILE_IN_USE
-            }
-        },
-        None => STATUS_SUCCESS,
-    };
-
-    let op_info = make_op_info(info, CF_OPERATION_TYPE_ACK_RENAME);
-    let mut op_params = CF_OPERATION_PARAMETERS {
-        ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-            + size_of::<CF_OPERATION_PARAMETERS_0_6>()) as u32,
-        Anonymous: CF_OPERATION_PARAMETERS_0 {
-            AckRename: CF_OPERATION_PARAMETERS_0_6 {
-                Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
-                CompletionStatus: status,
+        let status = match extract_norm_path(ctx, info) {
+            Some(norm) => match ctx.locks.check_mutation_allowed(&norm) {
+                Ok(()) => STATUS_SUCCESS,
+                Err(e) => {
+                    warn!(path = %norm, error = %e, "blocked cfapi rename due to lock/dirty guard");
+                    STATUS_CLOUD_FILE_IN_USE
+                }
             },
-        },
-    };
-    let _ = CfExecute(&op_info, &mut op_params);
+            None => STATUS_SUCCESS,
+        };
+
+        let op_info = make_op_info(info, CF_OPERATION_TYPE_ACK_RENAME);
+        let mut op_params = CF_OPERATION_PARAMETERS {
+            ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                + size_of::<CF_OPERATION_PARAMETERS_0_6>()) as u32,
+            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                AckRename: CF_OPERATION_PARAMETERS_0_6 {
+                    Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
+                    CompletionStatus: status,
+                },
+            },
+        };
+        let _ = CfExecute(&op_info, &mut op_params);
+    }
 }
 
 pub unsafe extern "system" fn cb_close_completion<R: RemoteStorage + 'static>(
     callback_info: *const CF_CALLBACK_INFO,
     callback_params: *const CF_CALLBACK_PARAMETERS,
 ) {
-    let info = &*callback_info;
-    let params = &*callback_params;
-    let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
+    unsafe {
+        let info = &*callback_info;
+        let params = &*callback_params;
+        let ctx = &*(info.CallbackContext as *const CallbackContext<R>);
 
-    if params
-        .Anonymous
-        .CloseCompletion
-        .Flags
-        .contains(CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED)
-    {
-        return;
-    }
+        if params
+            .Anonymous
+            .CloseCompletion
+            .Flags
+            .contains(CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED)
+        {
+            return;
+        }
 
-    let Some(norm) = extract_norm_path(ctx, info) else {
-        return;
-    };
-    let full = ctx.sync_root.join(norm.replace('/', "\\"));
-    let Ok(meta) = std::fs::metadata(&full) else {
-        return;
-    };
-    if meta.is_dir() {
-        return;
-    }
+        let Some(norm) = extract_norm_path(ctx, info) else {
+            return;
+        };
+        let full = ctx.sync_root.join(norm.replace('/', "\\"));
+        let Ok(meta) = std::fs::metadata(&full) else {
+            return;
+        };
+        if meta.is_dir() {
+            return;
+        }
 
-    let size = meta.len();
-    let mtime_sec = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        let size = meta.len();
+        let mtime_sec = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
 
-    if let Ok(Some(rec)) = ctx.db.get(&norm) {
-        if rec.base_size != size || rec.base_mtime_sec != mtime_sec {
-            let _ = stage_local_file_dirty(
-                &full,
-                &norm,
-                size,
-                mtime_sec,
-                &ctx.cache_dir,
-                &ctx.db,
-                &ctx.locks,
-                &ctx.writeback_tx,
-            );
+        if let Ok(Some(rec)) = ctx.db.get(&norm) {
+            if rec.remote_size != size || rec.remote_mtime != mtime_sec {
+                let _ = stage_local_file_dirty(
+                    &full,
+                    &norm,
+                    size,
+                    mtime_sec,
+                    &ctx.cache_dir,
+                    &ctx.db,
+                    &ctx.locks,
+                    &ctx.writeback_tx,
+                );
+            }
         }
     }
 }
