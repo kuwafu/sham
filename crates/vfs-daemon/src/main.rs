@@ -88,6 +88,28 @@ async fn main() {
     let initial_online = rt.probe_remote().await;
     rt.record_probe_result(initial_online);
     if initial_online {
+    // Windows Cloud Filter API (cfapi) SyncRoot 登録・接続
+    #[cfg(windows)]
+    let _cfapi_session = match vfs_win::mount_cfapi(
+        &config.local.mount_point,
+        Arc::clone(&remote),
+        Arc::clone(&db),
+        Arc::clone(&locks),
+        config.local.cache_dir.clone(),
+        rt.min_free_bytes(),
+        wb_tx,
+        hyd_tx,
+    ) {
+        Ok(sess) => {
+            info!(mount = %config.local.mount_point.display(), "SHAM Windows cfapi SyncRoot mounted");
+            sess
+        }
+        Err(e) => {
+            error!(error = %e, "failed to mount Windows cfapi SyncRoot");
+            std::process::exit(1);
+        }
+    };
+
         match rt.run_reconcile(false, false) {
             Ok(sum) => info!(?sum, "initial reconcile completed"),
             Err(e) => warn!(error = %e, "initial reconcile failed (will retry periodically)"),
@@ -114,28 +136,6 @@ async fn main() {
         }
         Err(e) => {
             error!(error = %e, "failed to mount FUSE");
-            std::process::exit(1);
-        }
-    };
-
-    // Windows Cloud Filter API (cfapi) SyncRoot 登録・接続
-    #[cfg(windows)]
-    let _cfapi_session = match vfs_win::mount_cfapi(
-        &config.local.mount_point,
-        Arc::clone(&remote),
-        Arc::clone(&db),
-        Arc::clone(&locks),
-        config.local.cache_dir.clone(),
-        rt.min_free_bytes(),
-        wb_tx,
-        hyd_tx,
-    ) {
-        Ok(sess) => {
-            info!(mount = %config.local.mount_point.display(), "SHAM Windows cfapi SyncRoot mounted");
-            sess
-        }
-        Err(e) => {
-            error!(error = %e, "failed to mount Windows cfapi SyncRoot");
             std::process::exit(1);
         }
     };

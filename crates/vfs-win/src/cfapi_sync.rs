@@ -38,7 +38,7 @@ use windows::Win32::Storage::CloudFilters::{
     CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE,
     CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY,
-    CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_UPDATE,
+    CF_POPULATION_POLICY_FULL, CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE,
     CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -175,7 +175,7 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
             PCWSTR(root_wide.as_ptr()),
             &sync_reg as *const CF_SYNC_REGISTRATION,
             &policies as *const CF_SYNC_POLICIES,
-            CF_REGISTER_FLAG_UPDATE,
+            CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
         )
         .map_err(|e| SyncError::Io(std::io::Error::other(format!("CfRegisterSyncRoot: {e}"))))?;
     }
@@ -269,33 +269,25 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
     let entries = db.list_all()?;
     let mut created = 0usize;
 
+    // 1. 先にディレクトリ階層をルート側から順にプレースホルダーとして作成
     let mut dirs: Vec<_> = entries.iter().filter(|e| e.is_dir).collect();
     dirs.sort_by_key(|e| e.norm_path.len());
     for d in dirs {
-        let win_rel = d.norm_path.replace('/', "\\");
-        let full = sync_root.join(&win_rel);
-        if !full.exists() {
-            let _ = create_single_placeholder(
-                sync_root,
-                &win_rel,
-                &d.norm_path,
-                0,
-                d.remote_mtime,
-                true,
-            );
+        if ensure_placeholder_dirs(sync_root, &d.norm_path, d.remote_mtime)? {
             created += 1;
         }
     }
 
+    // 2. ファイルのプレースホルダー作成 (fs::create_dir_all は絶対に使わず、親もプレースホルダーで作る)
     for f in entries.iter().filter(|e| !e.is_dir) {
         if matches!(f.state, FileState::Dirty | FileState::Syncing) {
             continue;
         }
+        if let Some((parent_norm, _)) = f.norm_path.rsplit_once('/') {
+            let _ = ensure_placeholder_dirs(sync_root, parent_norm, f.remote_mtime);
+        }
         let win_rel = f.norm_path.replace('/', "\\");
         let full = sync_root.join(&win_rel);
-        if let Some(parent) = full.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if !full.exists() {
             if let Err(e) = create_single_placeholder(
                 sync_root,
@@ -314,6 +306,25 @@ pub fn sync_placeholders_from_db(sync_root: &Path, db: &StateDb) -> Result<usize
 
     debug!(created, "synced placeholders from StateDb to SyncRoot");
     Ok(created)
+}
+
+/// ルートから指定の相対ディレクトリまでの全階層を cfapi プレースホルダーディレクトリとして保証する
+fn ensure_placeholder_dirs(sync_root: &Path, dir_norm_path: &str, mtime_sec: i64) -> Result<bool> {
+    let mut any_created = false;
+    let mut cur_norm = String::new();
+    for seg in dir_norm_path.split('/').filter(|s| !s.is_empty()) {
+        if !cur_norm.is_empty() {
+            cur_norm.push('/');
+        }
+        cur_norm.push_str(seg);
+        let win_rel = cur_norm.replace('/', "\\");
+        let full = sync_root.join(&win_rel);
+        if !full.exists() {
+            create_single_placeholder(sync_root, &win_rel, &cur_norm, 0, mtime_sec, true)?;
+            any_created = true;
+        }
+    }
+    Ok(any_created)
 }
 
 fn create_single_placeholder(
@@ -338,9 +349,8 @@ fn create_single_placeholder(
     let flags = if is_dir {
         CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
             | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION
-            | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE
     } else {
-        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE
+        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
     };
 
     let mut info = [CF_PLACEHOLDER_CREATE_INFO {
@@ -370,7 +380,12 @@ fn create_single_placeholder(
             CF_CREATE_FLAG_NONE,
             Some(&mut processed),
         )
-        .map_err(|e| SyncError::Io(std::io::Error::other(format!("CfCreatePlaceholders: {e}"))))?;
+        .map_err(|e| {
+            SyncError::Io(std::io::Error::other(format!(
+                "CfCreatePlaceholders({win_rel}): {e} (entry_hr={:?})",
+                info[0].Result
+            )))
+        })?;
     }
     Ok(())
 }

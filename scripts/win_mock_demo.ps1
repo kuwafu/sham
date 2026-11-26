@@ -43,9 +43,9 @@ trigger_bind = "127.0.0.1:19876"
 "@ | Set-Content -Path $cfgPath -Encoding UTF8
 
 Write-Host "=== Config generated at $cfgPath ==="
-Write-Host "SyncRoot (Explorerで開いて確認): $Mnt"
-Write-Host "Mock Server (正本): $Srv"
-Write-Host "別窓で .\target\debug\shamctl.exe status / watch / pin notes/hello.txt が叩けるぞ！"
-Write-Host "起動中... Ctrl+C で安全に切断する。"
+Write-Host "SyncRoot (open in Explorer): $Mnt"
+Write-Host "Mock Server (source): $Srv"
+Write-Host "In another terminal: .\target\debug\shamctl.exe status / watch / pin notes/hello.txt"
+Write-Host "Running shamd.exe... Press Ctrl+C to unmount cleanly."
 
 & ".\target\debug\shamd.exe" --config $cfgPath
