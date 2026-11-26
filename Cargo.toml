@@ -35,5 +35,3 @@ windows = "0.62.2"
 
 [profile.release]
 strip = true
-lto = "thin"
-codegen-units = 1

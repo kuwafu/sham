@@ -87,13 +87,9 @@ async fn main() {
 
     let initial_online = rt.probe_remote().await;
     rt.record_probe_result(initial_online);
-    if initial_online {
     // Windows Cloud Filter API (cfapi) SyncRoot 登録・接続
     #[cfg(windows)]
-    let mut _cfapi_session: Option<vfs_win::CfapiSession> = None;
-    #[cfg(windows)]
-    {
-        _cfapi_session = Some(match vfs_win::mount_cfapi(
+    let _cfapi_session = match vfs_win::mount_cfapi(
         &config.local.mount_point,
         Arc::clone(&remote),
         Arc::clone(&db),
@@ -111,9 +107,9 @@ async fn main() {
             error!(error = %e, "failed to mount Windows cfapi SyncRoot");
             std::process::exit(1);
         }
-    });
-    }
+    };
 
+    if initial_online {
         match rt.run_reconcile(false, false) {
             Ok(sum) => info!(?sum, "initial reconcile completed"),
             Err(e) => warn!(error = %e, "initial reconcile failed (will retry periodically)"),
