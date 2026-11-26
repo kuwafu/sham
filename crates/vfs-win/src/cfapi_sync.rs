@@ -618,14 +618,12 @@ pub fn stage_local_file_dirty(
         cache_uuid: None,
         state: FileState::Dirty,
         is_pinned: false,
-        remote_size: size,
-        remote_mtime: mtime_sec,
+        remote_size: 0,
+        remote_mtime: 0,
         last_accessed_at: now,
     });
     rec.cache_uuid = Some(cache_uuid);
     rec.state = FileState::Dirty;
-    rec.remote_size = size;
-    rec.remote_mtime = mtime_sec;
     rec.last_accessed_at = now;
     db.upsert(&rec)?;
 
