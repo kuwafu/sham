@@ -343,7 +343,7 @@ fn create_single_placeholder(
     let attrs = if is_dir {
         FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
     } else {
-        FILE_ATTRIBUTE_NORMAL.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+        FILE_ATTRIBUTE_NORMAL.0
     };
 
     let flags = if is_dir {
