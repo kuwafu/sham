@@ -1,3 +1,5 @@
+mod update;
+
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -9,11 +11,15 @@ const DEFAULT_SOCKET: &str = "/tmp/sham-demo/sham.sock";
 const DEFAULT_SOCKET: &str = r"\\.\pipe\sham";
 
 #[derive(Debug, Parser)]
-#[command(name = "shamctl", about = "Control CLI for shamd")]
+#[command(
+    name = "shamctl",
+    version = env!("CARGO_PKG_VERSION"),
+    about = "Control CLI for shamd"
+)]
 struct Cli {
-    #[arg(long, env = "SHAM_SOCKET", default_value = DEFAULT_SOCKET)]
+    #[arg(long, global = true, env = "SHAM_SOCKET", default_value = DEFAULT_SOCKET)]
     socket: PathBuf,
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
     command: Command,
@@ -36,25 +42,54 @@ enum Command {
     ApproveDelete,
     NukeRebuild,
     Shutdown,
+    Update {
+        /// 最新バージョンの確認のみ行い、更新は実行しない
+        #[arg(long)]
+        check: bool,
+        /// 同一バージョンでも強制的に上書き更新する
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[cfg(unix)]
-fn connect_ipc(path: &Path) -> std::io::Result<Box<dyn ReadWrite>> {
+pub(crate) fn connect_ipc(path: &Path) -> std::io::Result<Box<dyn ReadWrite>> {
     let s = std::os::unix::net::UnixStream::connect(path)?;
     Ok(Box::new(s))
 }
 
 #[cfg(windows)]
-fn connect_ipc(path: &Path) -> std::io::Result<Box<dyn ReadWrite>> {
+pub(crate) fn connect_ipc(path: &Path) -> std::io::Result<Box<dyn ReadWrite>> {
     let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
     Ok(Box::new(f))
 }
 
-trait ReadWrite: Read + Write {}
+pub(crate) trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
 fn main() {
+    update::cleanup_old_binaries();
+
     let cli = Cli::parse();
+
+    if let Command::Update { check, force } = cli.command {
+        let opts = update::UpdateOptions {
+            socket_path: cli.socket,
+            check_only: check,
+            force,
+            json_output: cli.json,
+        };
+        if let Err(e) = update::run_update(&opts) {
+            if cli.json {
+                println!("{}", json!({ "ok": false, "error": e }));
+            } else {
+                eprintln!("update failed: {e}");
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let is_watch = matches!(cli.command, Command::Watch);
 
     let payload: Value = match cli.command {
@@ -70,6 +105,7 @@ fn main() {
         Command::ApproveDelete => json!({ "cmd": "approve-delete" }),
         Command::NukeRebuild => json!({ "cmd": "nuke-rebuild" }),
         Command::Shutdown => json!({ "cmd": "shutdown" }),
+        Command::Update { .. } => unreachable!(),
     };
 
     let mut stream = match connect_ipc(&cli.socket) {

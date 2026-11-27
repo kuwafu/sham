@@ -1,0 +1,32 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,x86_64-pc-windows-msvc
+      - run: cargo install --locked cargo-xwin
+      - run: cargo build --release --target x86_64-unknown-linux-musl -p vfs-daemon -p vfsctl
+      - run: cargo xwin build --release --target x86_64-pc-windows-msvc -p vfs-daemon -p vfsctl
+      - name: Package
+        run: |
+          TAG=${GITHUB_REF_NAME}
+          mkdir -p dist/win dist/linux
+          cp target/x86_64-pc-windows-msvc/release/shamd.exe target/x86_64-pc-windows-msvc/release/shamctl.exe dist/win/
+          cp -r packaging/windows/* dist/win/ 2>/dev/null || true
+          (cd dist/win && zip -r ../sham-${TAG}-windows-x86_64.zip .)
+          cp target/x86_64-unknown-linux-musl/release/shamd target/x86_64-unknown-linux-musl/release/shamctl dist/linux/
+          tar czf dist/sham-${TAG}-linux-x86_64.tar.gz -C dist/linux .
+          tar czf dist/sham-${TAG}-server-kit.tar.gz -C packaging/server . 2>/dev/null || true
+          (cd dist && sha256sum sham-* > SHA256SUMS.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

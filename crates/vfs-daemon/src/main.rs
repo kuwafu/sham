@@ -25,7 +25,11 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
-#[command(name = "shamd", about = "SHAM (SMB Hydrated Atomic Mount) Daemon")]
+#[command(
+    name = "shamd",
+    version = env!("CARGO_PKG_VERSION"),
+    about = "SHAM (SMB Hydrated Atomic Mount) Daemon"
+)]
 struct Cli {
     #[arg(short, long, default_value = "config.toml")]
     config: PathBuf,
@@ -34,8 +38,36 @@ struct Cli {
     foreground: bool,
 }
 
+/// セルフアップデート等で残った同ディレクトリの古い .old バイナリを掃除する
+fn cleanup_old_binaries() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".old") && (lower.starts_with("shamd") || lower.starts_with("shamctl")) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    cleanup_old_binaries();
+
     let cli = Cli::parse();
 
     #[cfg(windows)]
@@ -205,7 +237,7 @@ async fn main() {
         })
     };
 
-    info!("shamd v1.0 is running.");
+    info!("shamd v{} is running.", env!("CARGO_PKG_VERSION"));
 
     #[cfg(unix)]
     {

@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 
 #[derive(Debug, Serialize)]
 pub struct StatusSnapshot {
+    pub version: String,
     pub online: bool,
     pub total_entries: usize,
     pub dirty_count: usize,
@@ -231,6 +232,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let pinned_count = all.iter().filter(|r| r.is_pinned).count();
         let pending_delete_count = self.db.list_pending_deletes()?.len();
         Ok(StatusSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             online: self.is_online(),
             total_entries: all.len(),
             dirty_count,
@@ -696,5 +698,26 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_snapshot_includes_cargo_pkg_version() {
+        let snap = StatusSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            online: true,
+            total_entries: 1,
+            dirty_count: 0,
+            syncing_count: 0,
+            pinned_count: 0,
+            pending_delete_count: 0,
+            circuit_breaker_tripped: false,
+        };
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     }
 }
