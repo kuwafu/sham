@@ -92,15 +92,35 @@ fn strip_sync_root_path(sync_root: &Path, raw_win_path: &str) -> Option<String> 
     if raw_win_path.is_empty() {
         return None;
     }
-    let root_str = sync_root.to_string_lossy();
-    let root_tail = root_str.split(':').nth(1).unwrap_or(root_str.as_ref());
-    let raw_lower = raw_win_path.to_ascii_lowercase();
-    let tail_lower = root_tail.to_ascii_lowercase();
+    let raw_norm = raw_win_path.replace('/', "\\");
+    let root_norm = sync_root.to_string_lossy().replace('/', "\\");
+    let root_tail = root_norm
+        .split(':')
+        .nth(1)
+        .unwrap_or(root_norm.as_ref())
+        .trim_end_matches('\\');
 
-    let rel_slice = if let Some(pos) = raw_lower.find(&tail_lower) {
-        &raw_win_path[pos + root_tail.len()..]
+    let rel_slice = if !root_tail.is_empty() {
+        let raw_lower = raw_norm.to_ascii_lowercase();
+        let tail_lower = root_tail.to_ascii_lowercase();
+        if let Some(pos) = raw_lower.find(&tail_lower) {
+            let after = &raw_norm[pos + tail_lower.len()..];
+            if after.is_empty() {
+                return None;
+            }
+            if !after.starts_with('\\') {
+                // e.g. \Users\admin\SHAM_trash は \Users\admin\SHAM の配下ではない
+                return None;
+            }
+            &after[1..]
+        } else if raw_norm.starts_with('\\') || raw_norm.contains(':') {
+            // SyncRoot 外の絶対パス・ボリュームパス
+            return None;
+        } else {
+            raw_norm.as_str()
+        }
     } else {
-        raw_win_path
+        raw_norm.as_str()
     };
 
     let trimmed = rel_slice.trim_start_matches('\\').replace('\\', "/");
@@ -211,26 +231,38 @@ unsafe fn send_transfer_chunk(
     unsafe { CfExecute(&op_info, &mut op_params) }
 }
 
-/// Route B: ローカル削除 / スコープ外移動時の SHAM_trash 退避 → DB削除 → PendingDelete 投入
+/// Route B: ローカル削除 / スコープ外移動時の SHAM_trash 退避 → DB削除 → キャッシュ削除 → PendingDelete 投入
 fn enqueue_route_b_delete<R: RemoteStorage + 'static>(ctx: &CallbackContext<R>, norm: &str) {
     let ts = now_sec();
     let Ok(Some(rec)) = ctx.db.get(norm) else {
         return;
     };
 
+    let mut cache_to_remove: Option<PathBuf> = None;
     if let Some(ref uuid) = rec.cache_uuid {
         let cache_path = ctx.cache_dir.join(uuid);
         if cache_path.is_file() {
             if let Err(e) = archive_to_trash(&ctx.trash_dir, norm, &cache_path, ts) {
-                warn!(path = %norm, error = %e, "failed to archive locally deleted cache to SHAM_trash");
+                warn!(
+                    path = %norm,
+                    error = %e,
+                    "failed to archive locally deleted cache to SHAM_trash; aborting remote delete"
+                );
+                return;
             }
-            let _ = std::fs::remove_file(&cache_path);
+            cache_to_remove = Some(cache_path);
         }
     }
 
-    let _ = ctx.db.delete_prefix(norm);
+    if let Err(e) = ctx.db.delete_prefix(norm) {
+        warn!(path = %norm, error = %e, "failed to delete DB entries for Route B delete");
+        return;
+    }
     ctx.locks.remove_prefix(norm);
     ctx.candidate_edits.remove(norm);
+    if let Some(cache_path) = cache_to_remove {
+        let _ = std::fs::remove_file(&cache_path);
+    }
 
     let pd = PendingDeleteRecord {
         norm_path: norm.to_string(),
@@ -258,6 +290,17 @@ pub unsafe extern "system" fn cb_fetch_data<R: RemoteStorage + 'static>(
 
         let req_offset = params.Anonymous.FetchData.RequiredFileOffset;
         let req_len = params.Anonymous.FetchData.RequiredLength;
+
+        if req_offset < 0 || req_len < 0 {
+            warn!(req_offset, req_len, "rejected negative cfapi fetch range");
+            let _ = send_transfer_chunk(info, req_offset.max(0), &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
+        let Some(req_end) = req_offset.checked_add(req_len) else {
+            warn!(req_offset, req_len, "rejected overflowing cfapi fetch range");
+            let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        };
 
         let Some(norm_path) = extract_norm_path(ctx, info) else {
             let _ = send_transfer_chunk(info, req_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
@@ -321,8 +364,12 @@ pub unsafe extern "system" fn cb_fetch_data<R: RemoteStorage + 'static>(
             return;
         }
 
-        let total_file_len = hydrated.size as i64;
-        let target_end = (req_offset + req_len).min(total_file_len);
+        let actual_file_len = file
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(hydrated.size);
+        let total_file_len = i64::try_from(actual_file_len).unwrap_or(i64::MAX);
+        let target_end = req_end.min(total_file_len);
         let mut cur_offset = req_offset;
         let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
 
@@ -339,7 +386,11 @@ pub unsafe extern "system" fn cb_fetch_data<R: RemoteStorage + 'static>(
             }
             let want = ((target_end - cur_offset) as usize).min(TRANSFER_CHUNK_BYTES);
             match file.read(&mut buf[..want]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    warn!(path = %norm_path, cur_offset, target_end, "unexpected EOF in cache during cfapi transfer");
+                    let _ = send_transfer_chunk(info, cur_offset, &[], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                    return;
+                }
                 Ok(n) => {
                     if let Err(e) = send_transfer_chunk(info, cur_offset, &buf[..n], STATUS_SUCCESS) {
                         warn!(path = %norm_path, error = %e, "CfExecute(TRANSFER_DATA) failed");
@@ -443,17 +494,24 @@ pub unsafe extern "system" fn cb_notify_rename<R: RemoteStorage + 'static>(
                                 STATUS_SUCCESS
                             }
                             Some(dst_norm) => {
-                                match ctx.remote.rename_atomic(Path::new(&src_norm), Path::new(&dst_norm)) {
-                                    Ok(_) => {
-                                        let _ = ctx.db.rename_prefix(&src_norm, &dst_norm);
-                                        ctx.locks.rename_prefix(&src_norm, &dst_norm);
-                                        ctx.candidate_edits.remove(&src_norm);
-                                        info!(from = %src_norm, to = %dst_norm, "propagated in-scope rename to remote");
-                                        STATUS_SUCCESS
-                                    }
-                                    Err(e) => {
-                                        warn!(from = %src_norm, to = %dst_norm, error = %e, "remote rename failed");
-                                        STATUS_CLOUD_FILE_UNSUCCESSFUL
+                                if let Err(e) = ctx.locks.check_mutation_allowed(&dst_norm) {
+                                    warn!(from = %src_norm, to = %dst_norm, error = %e, "blocked cfapi rename target due to lock/dirty guard");
+                                    STATUS_CLOUD_FILE_IN_USE
+                                } else {
+                                    match ctx.remote.rename_atomic(Path::new(&src_norm), Path::new(&dst_norm)) {
+                                        Ok(_) => {
+                                            if let Err(e) = ctx.db.rename_prefix(&src_norm, &dst_norm) {
+                                                warn!(from = %src_norm, to = %dst_norm, error = %e, "db rename_prefix failed after remote rename");
+                                            }
+                                            ctx.locks.rename_prefix(&src_norm, &dst_norm);
+                                            ctx.candidate_edits.remove(&src_norm);
+                                            info!(from = %src_norm, to = %dst_norm, "propagated in-scope rename to remote");
+                                            STATUS_SUCCESS
+                                        }
+                                        Err(e) => {
+                                            warn!(from = %src_norm, to = %dst_norm, error = %e, "remote rename failed");
+                                            STATUS_CLOUD_FILE_UNSUCCESSFUL
+                                        }
                                     }
                                 }
                             }

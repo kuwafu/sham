@@ -27,7 +27,10 @@ pub async fn serve_trigger<R: RemoteStorage + 'static>(
                     Ok(Ok(summary)) => ("200 OK", serde_json::to_string(&summary).unwrap_or_else(|_| "{}".into())),
                     Ok(Err(e)) => {
                         warn!(error = %e, "triggered reconcile returned error");
-                        ("500 Internal Server Error", format!("{{\"error\":\"{e}\"}}"))
+                        (
+                            "500 Internal Server Error",
+                            serde_json::json!({ "error": e.to_string() }).to_string(),
+                        )
                     }
                     Err(_) => ("500 Internal Server Error", "{\"error\":\"panic\"}".into()),
                 };

@@ -4,11 +4,11 @@ use std::path::Path;
 use sync_core::db::repo::StateDb;
 use sync_core::error::SyncError;
 use sync_core::guard::ignore::IgnoreMatcher;
-use sync_core::pipeline::hydrate::hydrate_file;
+use sync_core::pipeline::hydrate::{hydrate_file, rehydrate_file};
 use sync_core::pipeline::purge::gc_orphan_remote_tmps;
 use sync_core::pipeline::reconcile::{reconcile, ReconcileOptions};
 use sync_core::pipeline::writeback::{writeback_file, writeback_file_with_hook, WritebackOutcome};
-use sync_core::state::lock::{EntryRuntimeState, PathLockManager};
+use sync_core::state::lock::PathLockManager;
 use sync_core::state::machine::FileState;
 use sync_core::FetchContext;
 use uuid::Uuid;
@@ -163,7 +163,11 @@ fn hydrate_writeback_and_toctou_conflict_preservation() {
 
     match wb2 {
         WritebackOutcome::Conflicted { conflict_path, .. } => {
-            assert_eq!(conflict_path, "lectures/note (conflict_20261125_toctou).md");
+            assert!(
+                conflict_path.starts_with("lectures/note (conflict_20261125_toctou_")
+                    && conflict_path.ends_with(").md"),
+                "unexpected conflict path: {conflict_path}"
+            );
             // サーバー正本は無傷
             assert_eq!(fs::read(&srv_file).unwrap(), b"v3_server_direct_write_longer_payload");
             // クライアント編集分も conflict として無条件保全
@@ -200,7 +204,7 @@ fn lru_protects_pinned_and_orphan_tmp_gc_cleans_old_tmps() {
     let h_pin = hydrate_file(&remote, &db, &locks, &cache, "pinned.bin", FetchContext::UserExplicit, 0, future_now - 200, |_| Ok(10_000)).unwrap();
     let h_ev = hydrate_file(&remote, &db, &locks, &cache, "evictable.bin", FetchContext::UserExplicit, 0, future_now - 100, |_| Ok(10_000)).unwrap();
     db.set_pin("pinned.bin", true).unwrap();
-    locks.upsert("pinned.bin", EntryRuntimeState { state: FileState::Clean, is_pinned: true, ..Default::default() });
+    locks.set_state_and_pin("pinned.bin", FileState::Clean, true);
 
     // 空き容量が足りない状況(free=600, min_free=500, file=400 -> required=900, shortfall=300)で new.bin をHydrate
     let _h_new = hydrate_file(
@@ -226,6 +230,35 @@ fn lru_protects_pinned_and_orphan_tmp_gc_cleans_old_tmps() {
     let deleted_tmps = gc_orphan_remote_tmps(&remote, future_now, 3600).unwrap();
     assert_eq!(deleted_tmps, vec![".tmp_sync_orphan_old"]);
     assert!(!Path::new(&srv.join(".tmp_sync_orphan_old")).exists());
+
+    // Pin 留めファイルがリモート更新された場合、rehydrate_file で最新キャッシュへ差し替わること
+    fs::write(srv.join("pinned.bin"), vec![9u8; 700]).unwrap();
+    let rec_rep = reconcile(
+        &remote,
+        &db,
+        &locks,
+        &cache,
+        &IgnoreMatcher::default(),
+        &default_opts(),
+        future_now + 100,
+    )
+    .unwrap();
+    assert_eq!(rec_rep.pinned_needs_rehydrate, vec!["pinned.bin"]);
+    let h_pin_new = rehydrate_file(
+        &remote,
+        &db,
+        &locks,
+        &cache,
+        "pinned.bin",
+        FetchContext::UserExplicit,
+        0,
+        future_now + 100,
+        |_| Ok(10_000),
+    )
+    .unwrap();
+    assert!(!h_pin_new.already_hydrated);
+    assert_eq!(fs::read(&h_pin_new.cache_path).unwrap(), vec![9u8; 700]);
+    assert!(!h_pin.cache_path.exists());
 
     let _ = fs::remove_dir_all(&base);
 }

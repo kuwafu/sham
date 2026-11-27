@@ -3,11 +3,11 @@ use crate::error::{Result, SyncError};
 use crate::guard::filename::{detect_case_collisions, sanitize_and_validate};
 use crate::guard::ignore::IgnoreMatcher;
 use crate::pipeline::trash::archive_to_trash;
-use crate::state::lock::{EntryRuntimeState, PathLockManager};
+use crate::state::lock::PathLockManager;
 use crate::state::machine::FileState;
 use crate::{FileMeta, RemoteStorage};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 const MTIME_TOLERANCE_SEC: i64 = 2;
@@ -178,13 +178,7 @@ pub fn reconcile_with_trash<R: RemoteStorage>(
                         remote_mtime: rmeta.mtime_sec,
                         last_accessed_at: now_sec,
                     })?;
-                    locks.upsert(
-                        norm_path.clone(),
-                        EntryRuntimeState {
-                            state: FileState::Placeholder,
-                            ..Default::default()
-                        },
-                    );
+                    locks.set_state_and_pin(norm_path, FileState::Placeholder, false);
                 }
             }
             Some(local) => {
@@ -233,26 +227,21 @@ pub fn reconcile_with_trash<R: RemoteStorage>(
                         updated.remote_size = rmeta.size;
                         updated.remote_mtime = rmeta.mtime_sec;
                         db.upsert(&updated)?;
-                        if let Some(mut rt) = locks.get(norm_path) {
-                            rt.state = FileState::PendingDehydrate;
-                            locks.upsert(norm_path.clone(), rt);
-                        }
+                        locks.set_state(norm_path, FileState::PendingDehydrate);
                     }
                 } else {
                     report.updated_dehydrated.push(norm_path.clone());
                     if !opts.dry_run {
-                        if let Some(ref uuid) = local.cache_uuid {
-                            let _ = std::fs::remove_file(cache_dir.join(uuid));
-                        }
                         let mut updated = local.clone();
                         updated.cache_uuid = None;
                         updated.state = FileState::Placeholder;
                         updated.remote_size = rmeta.size;
                         updated.remote_mtime = rmeta.mtime_sec;
                         db.upsert(&updated)?;
-                        if let Some(mut rt) = locks.get(norm_path) {
-                            rt.state = FileState::Placeholder;
-                            locks.upsert(norm_path.clone(), rt);
+                        locks.update_state_if_present(norm_path, FileState::Placeholder);
+                        // キャッシュ実体は DB 更新成功後にのみ削除する
+                        if let Some(ref uuid) = local.cache_uuid {
+                            let _ = std::fs::remove_file(cache_dir.join(uuid));
                         }
                     }
                 }
@@ -260,31 +249,42 @@ pub fn reconcile_with_trash<R: RemoteStorage>(
         }
     }
 
-    // 5. Route A: リモート削除の確定反映 (参照 -> SHAM_trash 退避 -> メイン削除)
+    // 5. Route A: リモート削除の確定反映 (参照 -> SHAM_trash 退避 -> DB削除 -> キャッシュ削除)
     for del_path in delete_candidates {
-        report.deleted.push(del_path.clone());
-        if !opts.dry_run {
-            if let Some(rec) = local_map.get(&del_path) {
-                if let Some(ref uuid) = rec.cache_uuid {
-                    let cache_path = cache_dir.join(uuid);
-                    if let Some(td) = trash_dir {
-                        if cache_path.is_file() {
-                            if let Err(e) = archive_to_trash(td, &del_path, &cache_path, now_sec) {
-                                warn!(path = %del_path, error = %e, "failed to archive remote-deleted file to SHAM_trash");
-                            }
+        if opts.dry_run {
+            report.deleted.push(del_path);
+            continue;
+        }
+        let mut cache_to_remove: Option<PathBuf> = None;
+        if let Some(rec) = local_map.get(&del_path) {
+            if let Some(ref uuid) = rec.cache_uuid {
+                let cache_path = cache_dir.join(uuid);
+                if let Some(td) = trash_dir {
+                    if cache_path.is_file() {
+                        if let Err(e) = archive_to_trash(td, &del_path, &cache_path, now_sec) {
+                            warn!(
+                                path = %del_path,
+                                error = %e,
+                                "failed to archive remote-deleted file to SHAM_trash; aborting delete for next retry"
+                            );
+                            continue;
                         }
                     }
-                    let _ = std::fs::remove_file(&cache_path);
-                } else if !rec.is_dir {
-                    info!(
-                        path = %del_path,
-                        "remote-deleted uncached placeholder; skipping download (recovery via server vfs_recycle)"
-                    );
                 }
+                cache_to_remove = Some(cache_path);
+            } else if !rec.is_dir {
+                info!(
+                    path = %del_path,
+                    "remote-deleted uncached placeholder; skipping download (recovery via server vfs_recycle)"
+                );
             }
-            db.delete(&del_path)?;
-            locks.remove_prefix(&del_path);
         }
+        db.delete(&del_path)?;
+        locks.remove_prefix(&del_path);
+        if let Some(cache_path) = cache_to_remove {
+            let _ = std::fs::remove_file(&cache_path);
+        }
+        report.deleted.push(del_path);
     }
 
     info!(
@@ -297,4 +297,94 @@ pub fn reconcile_with_trash<R: RemoteStorage>(
         "reconcile finished"
     );
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RemoteEntry;
+    use uuid::Uuid;
+
+    struct EmptyRemote;
+    impl RemoteStorage for EmptyRemote {
+        fn check_sentinel(&self, _sentinel: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn stat(&self, _rel_path: &Path) -> Result<Option<FileMeta>> {
+            Ok(None)
+        }
+        fn list_recursive(&self) -> Result<Vec<RemoteEntry>> {
+            Ok(Vec::new())
+        }
+        fn download_to(&self, _rel_path: &Path, _dest: &Path) -> Result<FileMeta> {
+            unimplemented!()
+        }
+        fn upload_tmp(&self, _src: &Path, _tmp_rel_path: &Path) -> Result<()> {
+            unimplemented!()
+        }
+        fn rename_atomic(&self, _from_rel: &Path, _to_rel: &Path) -> Result<FileMeta> {
+            unimplemented!()
+        }
+        fn delete(&self, _rel_path: &Path) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn trash_archive_failure_aborts_delete_and_preserves_db_and_cache() {
+        let base = std::env::temp_dir().join(format!("sham_rec_trash_fail_{}", Uuid::new_v4()));
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        // trash_dir の場所に通常ファイルを置き、archive_to_trash() を確実に失敗させる
+        let broken_trash = base.join("broken_trash_file");
+        std::fs::write(&broken_trash, b"not a directory").unwrap();
+
+        let cache_uuid = "cached-file-uuid";
+        let cache_file = cache_dir.join(cache_uuid);
+        std::fs::write(&cache_file, b"precious cached data").unwrap();
+
+        let db = StateDb::open_in_memory().unwrap();
+        let locks = PathLockManager::new();
+        db.upsert(&FileRecord {
+            norm_path: "docs/keep.txt".into(),
+            is_dir: false,
+            cache_uuid: Some(cache_uuid.into()),
+            state: FileState::Clean,
+            is_pinned: false,
+            remote_size: 20,
+            remote_mtime: 1_700_000_000,
+            last_accessed_at: 1_700_000_000,
+        })
+        .unwrap();
+
+        let opts = ReconcileOptions {
+            sentinel_file: ".vfs_root_marker".into(),
+            quiet_period_sec: 0,
+            delete_breaker_min_count: 10,
+            delete_breaker_ratio: 0.5,
+            dry_run: false,
+            approve_delete: true,
+        };
+
+        let report = reconcile_with_trash(
+            &EmptyRemote,
+            &db,
+            &locks,
+            &cache_dir,
+            Some(&broken_trash),
+            &IgnoreMatcher::default(),
+            &opts,
+            true,
+            1_700_000_100,
+        )
+        .unwrap();
+
+        // 退避失敗により削除は中止され、DB・キャッシュともに残存すること
+        assert!(report.deleted.is_empty());
+        assert!(db.get("docs/keep.txt").unwrap().is_some());
+        assert!(cache_file.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

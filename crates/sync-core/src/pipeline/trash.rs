@@ -1,7 +1,8 @@
 use crate::error::Result;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 /// Unix epoch 秒を UTC の (year, month, day, hour, min, sec) に変換する
@@ -50,9 +51,10 @@ fn append_deleted_stamp(rel_path: &Path, stamp: &str) -> PathBuf {
     }
 }
 
-/// 二層退避: 相対パス構造を維持して SHAM_trash へ退避する。
-/// - 同一ドライブならハードリンク (追加容量 0KB)、失敗時はコピーへフォールバック
+/// 二層退避: 相対パス構造を維持して SHAM_trash へコピー退避する。
+/// - `create_new(true)` で排他作成してコピー退避（Windows でハードリンク先の ReadOnly が元ファイルへ波及する問題を回避）
 /// - 同名衝突時は `<stem>.deleted_YYYYMMDD_HHMMSS.<ext>` 形式でリネーム
+/// - コピー直後・ReadOnly 付与前に退避先 mtime を退避時刻 (`now_sec`) へ更新し、古いファイルの即時 GC を防止
 /// - 退避ファイルに読み取り専用属性を自動付与
 pub fn archive_to_trash(
     trash_dir: &Path,
@@ -65,25 +67,44 @@ pub fn archive_to_trash(
     }
 
     let rel = PathBuf::from(norm_path);
-    let mut dest = trash_dir.join(&rel);
-    if dest.exists() {
-        let stamp = format_utc_stamp(now_sec);
-        let mut candidate = trash_dir.join(append_deleted_stamp(&rel, &stamp));
-        let mut seq = 1u32;
-        while candidate.exists() {
-            let unique_stamp = format!("{stamp}_{seq}");
-            candidate = trash_dir.join(append_deleted_stamp(&rel, &unique_stamp));
-            seq += 1;
+    let stamp = format_utc_stamp(now_sec);
+
+    let (dest, mut dst_file) = {
+        let mut candidate = trash_dir.join(&rel);
+        if let Some(parent) = candidate.parent() {
+            fs::create_dir_all(parent)?;
         }
-        dest = candidate;
-    }
+        let mut seq = 0u32;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let unique_stamp = if seq == 0 {
+                        stamp.clone()
+                    } else {
+                        format!("{stamp}_{seq}")
+                    };
+                    seq = seq.saturating_add(1);
+                    candidate = trash_dir.join(append_deleted_stamp(&rel, &unique_stamp));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let copy_res: io::Result<()> = (|| {
+        let mut src = File::open(src_file)?;
+        io::copy(&mut src, &mut dst_file)?;
+        dst_file.sync_all()?;
+        let archived_time = UNIX_EPOCH + Duration::from_secs(now_sec.max(0) as u64);
+        dst_file.set_modified(archived_time)?;
+        Ok(())
+    })();
 
-    if fs::hard_link(src_file, &dest).is_err() {
-        fs::copy(src_file, &dest)?;
+    drop(dst_file);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&dest);
+        return Err(e.into());
     }
 
     if let Ok(meta) = fs::metadata(&dest) {
@@ -151,7 +172,6 @@ fn gc_dir_recursive(root: &Path, dir: &Path, cutoff_sec: i64, removed: &mut usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
 
     #[test]
     fn archive_handles_collision_readonly_and_gc() {
@@ -161,25 +181,63 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         fs::write(&src, b"v1").unwrap();
 
-        let p1 = archive_to_trash(&trash, "notes/sample.txt", &src, 1_795_680_000).unwrap();
+        let archive_ts = 1_795_680_000i64;
+        let p1 = archive_to_trash(&trash, "notes/sample.txt", &src, archive_ts).unwrap();
         assert!(p1.exists());
         assert!(fs::metadata(&p1).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&p1).unwrap(), b"v1");
 
         // 同名衝突時は .deleted_YYYYMMDD_HHMMSS 付きにリネーム退避
         let src2 = base.join("sample2.txt");
         fs::write(&src2, b"v2").unwrap();
-        let p2 = archive_to_trash(&trash, "notes/sample.txt", &src2, 1_795_680_000).unwrap();
+        let p2 = archive_to_trash(&trash, "notes/sample.txt", &src2, archive_ts).unwrap();
         assert_ne!(p1, p2);
         assert!(p2.file_name().unwrap().to_string_lossy().contains(".deleted_"));
         assert!(fs::metadata(&p2).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&p2).unwrap(), b"v2");
 
         // 未来の時刻で GC すると両方消える
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs() as i64;
-        let removed = gc_trash(&trash, 1, now + 200_000).unwrap();
+        let removed = gc_trash(&trash, 1, archive_ts + 200_000).unwrap();
         assert_eq!(removed, 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn old_mtime_file_survives_immediate_gc_and_source_stays_deletable() {
+        let base = std::env::temp_dir().join(format!("sham_trash_old_{}", uuid::Uuid::new_v4()));
+        let trash = base.join("SHAM_trash");
+        let src = base.join("ancient.txt");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&src, b"ancient content").unwrap();
+
+        // 元ファイルに100日前の古い mtime を設定
+        let now_sec = 1_795_680_000i64;
+        let ancient_sec = now_sec - 100 * 86_400;
+        let f = OpenOptions::new().write(true).open(&src).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(ancient_sec as u64))
+            .unwrap();
+        drop(f);
+
+        let archived = archive_to_trash(&trash, "archive/ancient.txt", &src, now_sec).unwrap();
+        assert!(archived.exists());
+        assert!(fs::metadata(&archived).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&archived).unwrap(), b"ancient content");
+
+        // 元ファイルは ReadOnly に波及しておらず、そのまま削除可能であること
+        assert!(!fs::metadata(&src).unwrap().permissions().readonly());
+        fs::remove_file(&src).unwrap();
+        assert!(!src.exists());
+
+        // 退避直後に保持日数 30日で GC しても消えないこと
+        let removed_now = gc_trash(&trash, 30, now_sec).unwrap();
+        assert_eq!(removed_now, 0);
+        assert!(archived.exists());
+
+        // 31日後には GC 対象として削除されること
+        let removed_later = gc_trash(&trash, 30, now_sec + 31 * 86_400).unwrap();
+        assert_eq!(removed_later, 1);
+        assert!(!archived.exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

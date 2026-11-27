@@ -3,7 +3,7 @@ use crate::callbacks::{
     CallbackContext, CandidateEdit,
 };
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
@@ -11,13 +11,13 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sync_core::db::repo::{FileRecord, StateDb};
 use sync_core::error::{Result, SyncError};
 use sync_core::guard::filename::sanitize_and_validate;
 use sync_core::guard::ignore::IgnoreMatcher;
-use sync_core::state::lock::{EntryRuntimeState, PathLockManager};
+use sync_core::state::lock::PathLockManager;
 use sync_core::state::machine::FileState;
 use sync_core::RemoteStorage;
 use tokio::sync::mpsc::UnboundedSender;
@@ -63,12 +63,27 @@ fn internal_deletes() -> &'static DashMap<String, Instant> {
 }
 
 pub fn mark_internal_delete(norm_path: &str) {
-    internal_deletes().insert(norm_path.to_string(), Instant::now());
+    let map = internal_deletes();
+    map.retain(|_, ts| ts.elapsed() < Duration::from_secs(30));
+    map.insert(norm_path.to_string(), Instant::now());
 }
 
 pub fn take_internal_delete(norm_path: &str) -> bool {
-    if let Some((_, ts)) = internal_deletes().remove(norm_path) {
-        return ts.elapsed() < Duration::from_secs(10);
+    let map = internal_deletes();
+    if let Some((_, ts)) = map.remove(norm_path) {
+        if ts.elapsed() < Duration::from_secs(10) {
+            return true;
+        }
+    }
+    // 親ディレクトリの remove_dir_all による子エントリ削除も内部削除として識別する
+    let mut cur = norm_path;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if let Some(ts) = map.get(parent) {
+            if ts.elapsed() < Duration::from_secs(10) {
+                return true;
+            }
+        }
+        cur = parent;
     }
     false
 }
@@ -98,6 +113,7 @@ pub struct CfapiSession {
     ctx_raw: *mut c_void,
     drop_ctx: fn(*mut c_void),
     stop_watcher: Arc<AtomicBool>,
+    watcher_handle: Option<JoinHandle<()>>,
 }
 
 unsafe impl Send for CfapiSession {}
@@ -106,6 +122,9 @@ unsafe impl Sync for CfapiSession {}
 impl Drop for CfapiSession {
     fn drop(&mut self) {
         self.stop_watcher.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.watcher_handle.take() {
+            let _ = handle.join();
+        }
         unsafe {
             if let Err(e) = CfDisconnectSyncRoot(self.conn_key) {
                 warn!(error = %e, "CfDisconnectSyncRoot failed");
@@ -277,7 +296,7 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     }
 
     let stop_watcher = Arc::new(AtomicBool::new(false));
-    spawn_local_change_watcher(
+    let watcher_handle = spawn_local_change_watcher(
         sync_root.to_path_buf(),
         cache_dir,
         db,
@@ -293,6 +312,7 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
         ctx_raw,
         drop_ctx: drop_typed_ctx::<R>,
         stop_watcher,
+        watcher_handle,
     })
 }
 
@@ -528,6 +548,7 @@ pub fn mark_in_sync(sync_root: &Path, norm_path: &str, in_sync: bool) -> Result<
 }
 
 /// 書戻し完了後にローカル実体の mtime をサーバー確定値へ同期してから InSync 化する (無限ループ防止)
+/// 新規作成ファイルでまだプレースホルダー化されていない場合は CfConvertToPlaceholder で変換する。
 pub fn mark_in_sync_with_mtime(
     sync_root: &Path,
     norm_path: &str,
@@ -546,13 +567,32 @@ pub fn mark_in_sync_with_mtime(
             }
         }
     }
+    let wide = path_to_wide_null(&full);
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    let is_placeholder =
+        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
     let handle = open_cf_handle(&full)?;
-    let state = if in_sync {
-        CF_IN_SYNC_STATE_IN_SYNC
+    let res = if !is_placeholder && in_sync {
+        let id_bytes = norm_path.as_bytes();
+        unsafe {
+            CfConvertToPlaceholder(
+                handle,
+                Some(id_bytes.as_ptr() as *const c_void),
+                id_bytes.len() as u32,
+                CF_CONVERT_FLAG_MARK_IN_SYNC,
+                None,
+                None,
+            )
+        }
     } else {
-        CF_IN_SYNC_STATE_NOT_IN_SYNC
+        let state = if in_sync {
+            CF_IN_SYNC_STATE_IN_SYNC
+        } else {
+            CF_IN_SYNC_STATE_NOT_IN_SYNC
+        };
+        unsafe { CfSetInSyncState(handle, state, CF_SET_IN_SYNC_FLAG_NONE, None) }
     };
-    let res = unsafe { CfSetInSyncState(handle, state, CF_SET_IN_SYNC_FLAG_NONE, None) };
     unsafe {
         let _ = CloseHandle(handle);
     }
@@ -573,15 +613,22 @@ fn spawn_local_change_watcher(
     candidate_edits: Arc<DashMap<String, CandidateEdit>>,
     stabilize_dur: Duration,
     stop: Arc<AtomicBool>,
-) {
-    let _ = thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
         .name("sham-win-watcher".into())
         .spawn(move || {
             let ignore = IgnoreMatcher::default();
             let mut staged_sig: HashMap<String, (u64, i64)> = HashMap::new();
 
             while !stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(800));
+                // 停止応答性を高めるため 100ms 刻みで 800ms 待機
+                for _ in 0..8 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let mut seen = HashSet::new();
                 scan_dir_for_edits(
                     &sync_root,
                     &sync_root,
@@ -593,9 +640,12 @@ fn spawn_local_change_watcher(
                     &candidate_edits,
                     stabilize_dur,
                     &mut staged_sig,
+                    &mut seen,
                 );
+                staged_sig.retain(|k, _| seen.contains(k));
             }
-        });
+        })
+        .ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,6 +660,7 @@ fn scan_dir_for_edits(
     candidate_edits: &DashMap<String, CandidateEdit>,
     stabilize_dur: Duration,
     staged_sig: &mut HashMap<String, (u64, i64)>,
+    seen: &mut HashSet<String>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -657,13 +708,7 @@ fn scan_dir_for_edits(
                         remote_mtime: mtime_sec,
                         last_accessed_at: mtime_sec,
                     });
-                    locks.upsert(
-                        norm.clone(),
-                        EntryRuntimeState {
-                            state: FileState::Placeholder,
-                            ..Default::default()
-                        },
-                    );
+                    locks.set_state(&norm, FileState::Placeholder);
                 }
             }
             scan_dir_for_edits(
@@ -677,6 +722,7 @@ fn scan_dir_for_edits(
                 candidate_edits,
                 stabilize_dur,
                 staged_sig,
+                seen,
             );
             continue;
         }
@@ -687,6 +733,8 @@ fn scan_dir_for_edits(
         if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0 {
             continue;
         }
+
+        seen.insert(norm.clone());
 
         let size = meta.len();
         let mtime_sec = meta
@@ -779,13 +827,21 @@ pub fn stage_local_file_dirty(
     locks: &PathLockManager,
     writeback_tx: &UnboundedSender<String>,
 ) -> Result<()> {
+    fs::create_dir_all(cache_dir)?;
     let existing = db.get(norm_path)?;
-    let cache_uuid = existing
-        .as_ref()
-        .and_then(|r| r.cache_uuid.clone())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let old_uuid = existing.as_ref().and_then(|r| r.cache_uuid.clone());
+    let cache_uuid = Uuid::new_v4().to_string();
+    let staging = cache_dir.join(format!(".st_{cache_uuid}"));
     let cache_path = cache_dir.join(&cache_uuid);
-    fs::copy(full_path, &cache_path)?;
+
+    if let Err(e) = fs::copy(full_path, &staging) {
+        let _ = fs::remove_file(&staging);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&staging, &cache_path) {
+        let _ = fs::remove_file(&staging);
+        return Err(e.into());
+    }
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -802,14 +858,22 @@ pub fn stage_local_file_dirty(
         remote_mtime: 0,
         last_accessed_at: now,
     });
-    rec.cache_uuid = Some(cache_uuid);
+    rec.cache_uuid = Some(cache_uuid.clone());
     rec.state = FileState::Dirty;
     rec.last_accessed_at = now;
-    db.upsert(&rec)?;
+    if let Err(e) = db.upsert(&rec) {
+        let _ = fs::remove_file(&cache_path);
+        return Err(e);
+    }
 
-    let mut rt = locks.get(norm_path).unwrap_or_default();
-    rt.state = FileState::Dirty;
-    locks.upsert(norm_path.to_string(), rt);
+    locks.set_state(norm_path, FileState::Dirty);
+
+    // 古いキャッシュ実体は DB 更新成功後に削除
+    if let Some(old) = old_uuid.as_deref() {
+        if old != cache_uuid {
+            let _ = fs::remove_file(cache_dir.join(old));
+        }
+    }
 
     let _ = writeback_tx.send(norm_path.to_string());
     Ok(())

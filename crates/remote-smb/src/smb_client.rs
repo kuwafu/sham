@@ -15,6 +15,19 @@ use tracing::{debug, warn};
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const SHARING_RETRY_MS: [u64; 3] = [100, 300, 1000];
+const UPLOAD_TIMEOUT_MIN_SECS: u64 = 60;
+const UPLOAD_TIMEOUT_MAX_SECS: u64 = 6 * 3600;
+/// 最低想定帯域 (512 KiB/s) 基準でファイルサイズ比例のアップロードタイムアウトを算出
+const UPLOAD_BYTES_PER_SEC_FLOOR: u64 = 512 * 1024;
+
+fn upload_timeout_for_size(base_timeout: Duration, file_size: u64) -> Duration {
+    let base_secs = base_timeout.as_secs().max(UPLOAD_TIMEOUT_MIN_SECS);
+    let extra_secs = file_size / UPLOAD_BYTES_PER_SEC_FLOOR;
+    let total_secs = base_secs
+        .saturating_add(extra_secs)
+        .min(UPLOAD_TIMEOUT_MAX_SECS);
+    Duration::from_secs(total_secs)
+}
 
 #[derive(Debug, Clone)]
 pub struct SmbRemoteConfig {
@@ -209,7 +222,9 @@ async fn op_stat(
         .await
         .map_err(|_| SmbError::Timeout);
     match res {
-        Ok(Ok(info)) if info.is_link() => Ok(None),
+        Ok(Ok(info)) if info.is_link() => Err(SyncError::Conflict(format!(
+            "refusing symlink on remote: {smb_path}"
+        ))),
         Ok(Ok(info)) => Ok(Some(meta_from_info(&info))),
         Ok(Err(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
         Ok(Err(e)) => {
@@ -360,6 +375,7 @@ async fn op_upload_tmp(
 
     let work: std::result::Result<(), SmbError> = async {
         ensure_parent_dirs(sess, tmp_rel_path, cfg.op_timeout).await?;
+        let file_size = std::fs::metadata(src).map_err(SmbError::Io)?.len();
         let mut file = File::open(src).map_err(SmbError::Io)?;
         let mut next_chunk = || -> Option<std::result::Result<Vec<u8>, std::io::Error>> {
             let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -372,7 +388,7 @@ async fn op_upload_tmp(
                 Err(e) => Some(Err(e)),
             }
         };
-        let upload_timeout = cfg.op_timeout.max(Duration::from_secs(60));
+        let upload_timeout = upload_timeout_for_size(cfg.op_timeout, file_size);
         tokio::time::timeout(
             upload_timeout,
             sess.client
@@ -462,6 +478,10 @@ async fn op_delete(
             .await
             .map_err(|_| SmbError::Timeout)?
         {
+            Ok(info) if info.is_link() => Err(SmbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to delete remote symlink: {smb_path}"),
+            ))),
             Ok(info) if info.is_directory => {
                 match tokio::time::timeout(
                     cfg.op_timeout,
@@ -597,5 +617,24 @@ impl RemoteStorage for SmbRemote {
     fn delete(&self, rel_path: &Path) -> Result<()> {
         let rel_path = rel_path.to_path_buf();
         self.call(|reply| SmbOp::Delete { rel_path, reply })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_timeout_scales_with_file_size() {
+        let base = Duration::from_secs(15);
+        assert_eq!(upload_timeout_for_size(base, 0), Duration::from_secs(60));
+        assert_eq!(
+            upload_timeout_for_size(base, 100 * 1024 * 1024),
+            Duration::from_secs(60 + 200)
+        );
+        assert_eq!(
+            upload_timeout_for_size(base, u64::MAX),
+            Duration::from_secs(UPLOAD_TIMEOUT_MAX_SECS)
+        );
     }
 }

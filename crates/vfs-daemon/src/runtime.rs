@@ -12,7 +12,7 @@ use sync_core::db::repo::StateDb;
 use sync_core::error::{Result, SyncError};
 use sync_core::guard::filename::sanitize_and_validate;
 use sync_core::guard::ignore::IgnoreMatcher;
-use sync_core::pipeline::hydrate::{available_disk_bytes, hydrate_file};
+use sync_core::pipeline::hydrate::{available_disk_bytes, hydrate_file, rehydrate_file};
 use sync_core::pipeline::purge::gc_orphan_remote_tmps;
 use sync_core::pipeline::reconcile::{reconcile_with_trash, ReconcileOptions, ReconcileReport};
 use sync_core::pipeline::trash::gc_trash;
@@ -137,10 +137,15 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let rolled = rollback_syncing_on_startup(&self.db)?;
         if !rolled.is_empty() {
             warn!(count = rolled.len(), "rolled back stuck Syncing entries to Dirty");
-            for p in &rolled {
-                let _ = self.writeback_tx.send(p.clone());
+        }
+        // DB の既存状態 (Dirty / PendingDehydrate / Pin 等) を起動直後の PathLockManager へ反映
+        if let Ok(all) = self.db.list_all() {
+            for rec in all {
+                self.locks
+                    .set_state_and_pin(&rec.norm_path, rec.state, rec.is_pinned);
             }
         }
+        self.requeue_all_dirty();
         self.requeue_all_pending_deletes();
         let trash_dir = self.config.local.effective_trash_dir();
         let _ = gc_trash(
@@ -290,6 +295,9 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 return Err(SyncError::SentinelMissing);
             }
             Err(e) => {
+                if matches!(e, SyncError::Offline(_)) {
+                    self.record_probe_result(false);
+                }
                 self.maybe_alert_auth_failure(&e);
                 return Err(e);
             }
@@ -297,8 +305,9 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
 
         let mut rehydrated = 0usize;
         if !dry_run {
+            let mut rehydrated_paths: Vec<String> = Vec::new();
             for p in &report.pinned_needs_rehydrate {
-                if hydrate_file(
+                if rehydrate_file(
                     self.remote.as_ref(),
                     self.db.as_ref(),
                     self.locks.as_ref(),
@@ -312,6 +321,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 .is_ok()
                 {
                     rehydrated += 1;
+                    rehydrated_paths.push(p.clone());
                     self.emit(DaemonEvent::Hydrated {
                         path: p.clone(),
                         ts: now,
@@ -325,11 +335,25 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
             );
             #[cfg(windows)]
             {
-                for del_path in &report.deleted {
+                // 子ファイル→親ディレクトリの順で削除し、remove_dir_all の誤検知を防ぐ
+                let mut deleted_sorted = report.deleted.clone();
+                deleted_sorted.sort_by_key(|p| std::cmp::Reverse(p.len()));
+                for del_path in &deleted_sorted {
                     let _ = vfs_win::remove_local_entry(&self.config.local.mount_point, del_path);
                 }
+                // リモート更新された非Pin/Pinファイルの古い SyncRoot 実体を除去して新プレースホルダーへ置換
+                for upd_path in &report.updated_dehydrated {
+                    let _ = vfs_win::remove_local_entry(&self.config.local.mount_point, upd_path);
+                }
+                for pin_path in &rehydrated_paths {
+                    let _ = vfs_win::remove_local_entry(&self.config.local.mount_point, pin_path);
+                }
                 let _ = vfs_win::sync_placeholders_from_db(&self.config.local.mount_point, &self.db);
+                for pin_path in &rehydrated_paths {
+                    let _ = vfs_win::set_pin_state(&self.config.local.mount_point, pin_path, true);
+                }
             }
+            let _ = rehydrated_paths;
             if !report.added.is_empty() || !report.deleted.is_empty() {
                 self.emit(DaemonEvent::Reconciled {
                     added: report.added.len(),
@@ -354,9 +378,7 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let norm = sanitize_and_validate(raw_path)
             .map_err(|e| SyncError::Config(format!("invalid path: {e:?}")))?;
         self.db.set_pin(&norm, pinned)?;
-        let mut rt = self.locks.get(&norm).unwrap_or_default();
-        rt.is_pinned = pinned;
-        self.locks.upsert(norm.clone(), rt);
+        self.locks.set_pin(&norm, pinned);
         #[cfg(windows)]
         {
             let _ = vfs_win::set_pin_state(&self.config.local.mount_point, &norm, pinned);
@@ -412,12 +434,16 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         let Some(rec) = self.db.get(&norm)? else {
             return Err(SyncError::Config(format!("not found: {norm}")));
         };
+        if rec.is_dir {
+            return Err(SyncError::Config(format!("cannot dehydrate directory: {norm}")));
+        }
         if rec.state != FileState::Clean {
             return Err(SyncError::Busy(format!("cannot dehydrate non-clean file: {norm}")));
         }
         if let Some(rt) = self.locks.get(&norm) {
             if rt.open_readers > 0 || rt.hold_count > 0 {
                 self.db.set_state(&norm, FileState::PendingDehydrate)?;
+                self.locks.set_state(&norm, FileState::PendingDehydrate);
                 return Ok(());
             }
         }
@@ -425,13 +451,10 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
         {
             vfs_win::dehydrate_placeholder(&self.config.local.mount_point, &norm)?;
         }
+        self.db.clear_cache_to_placeholder(&norm)?;
+        self.locks.update_state_if_present(&norm, FileState::Placeholder);
         if let Some(ref uuid) = rec.cache_uuid {
             let _ = std::fs::remove_file(self.config.local.cache_dir.join(uuid));
-        }
-        self.db.clear_cache_to_placeholder(&norm)?;
-        if let Some(mut rt) = self.locks.get(&norm) {
-            rt.state = FileState::Placeholder;
-            self.locks.upsert(norm, rt);
         }
         Ok(())
     }
@@ -535,12 +558,20 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 let Some(rec) = rt.db.get_pending_delete(&p_clone)? else {
                     return Ok(PendingDeleteOutcome::AlreadyDeleted);
                 };
-                execute_pending_delete(rt.remote.as_ref(), rt.db.as_ref(), &rec)
+                execute_pending_delete(
+                    rt.remote.as_ref(),
+                    rt.db.as_ref(),
+                    rt.locks.as_ref(),
+                    &rec,
+                )
             })
             .await;
 
             match res {
-                Ok(Ok(PendingDeleteOutcome::AbortedRemoteModified)) => {
+                Ok(Ok(
+                    PendingDeleteOutcome::AbortedRemoteModified
+                    | PendingDeleteOutcome::AbortedUnknownBaseline,
+                )) => {
                     let rt_rec = Arc::clone(&self);
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = rt_rec.run_reconcile(false, false);
@@ -549,6 +580,9 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
+                    if matches!(e, SyncError::Offline(_)) {
+                        self.record_probe_result(false);
+                    }
                     self.maybe_alert_auth_failure(&e);
                     warn!(path = %path, error = %e, "pending delete failed; will retry on reconnect");
                 }
@@ -624,6 +658,18 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                                 });
                             }
                             Ok(Ok(WritebackOutcome::Conflicted { norm_path, conflict_path })) => {
+                                #[cfg(windows)]
+                                {
+                                    // ローカル編集分は conflict_path へ退避済みのため、元パスはサーバー正本プレースホルダーへ置換して再競合ループを防止
+                                    let _ = vfs_win::remove_local_entry(
+                                        &self.config.local.mount_point,
+                                        &norm_path,
+                                    );
+                                    let _ = vfs_win::sync_placeholders_from_db(
+                                        &self.config.local.mount_point,
+                                        &self.db,
+                                    );
+                                }
                                 self.emit(DaemonEvent::ConflictDetected {
                                     path: norm_path.clone(),
                                     conflict_path: conflict_path.clone(),
@@ -636,6 +682,9 @@ impl<R: RemoteStorage + 'static> DaemonRuntime<R> {
                             }
                             Ok(Ok(WritebackOutcome::SkippedNotDirty)) => {}
                             Ok(Err(e)) => {
+                                if matches!(e, SyncError::Offline(_)) {
+                                    self.record_probe_result(false);
+                                }
                                 self.maybe_alert_auth_failure(&e);
                                 error!(path = %path, error = %e, "writeback failed");
                             }

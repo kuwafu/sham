@@ -207,6 +207,31 @@ async fn main() {
 
     info!("shamd v1.0 is running.");
 
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("received Ctrl+C signal");
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM signal");
+            }
+            _ = async {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                info!("received graceful shutdown trigger");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             info!("received Ctrl+C signal");

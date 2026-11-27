@@ -85,18 +85,25 @@ unsafe extern "system" fn hidden_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_QUERYENDSESSION || msg == WM_ENDSESSION {
-        info!(msg, "received Windows session end notification");
-        if let Some(tx) = SHUTDOWN_TX.get() {
-            let _ = tx.send(true);
-        }
-        return if msg == WM_QUERYENDSESSION {
+    match msg {
+        WM_QUERYENDSESSION => {
+            // 問い合わせ段階では終了を発火せず許可のみ返す（他アプリによるキャンセルに備える）
+            info!("received WM_QUERYENDSESSION; acknowledging without initiating shutdown");
             LRESULT(1)
-        } else {
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                info!("received confirmed WM_ENDSESSION; triggering graceful shutdown");
+                if let Some(tx) = SHUTDOWN_TX.get() {
+                    let _ = tx.send(true);
+                }
+            } else {
+                info!("received WM_ENDSESSION with wparam=0 (shutdown cancelled)");
+            }
             LRESULT(0)
-        };
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// コンソール制御イベント + WM_QUERYENDSESSION / WM_ENDSESSION の両方をフックする

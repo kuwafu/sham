@@ -13,8 +13,8 @@ pub fn send_alert(title: &str, body: &str) {
 
     #[cfg(windows)]
     {
-        let safe_title = title.replace('\'', "''");
-        let safe_body = body.replace('\'', "''");
+        let safe_title = title.replace(['\r', '\n'], " ").replace('\'', "''");
+        let safe_body = body.replace(['\r', '\n'], " ").replace('\'', "''");
         let script = format!(
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
              $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \

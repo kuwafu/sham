@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sync_core::db::repo::{FileRecord, StateDb};
 use sync_core::guard::filename::sanitize_and_validate;
 use sync_core::pipeline::hydrate::{available_disk_bytes, hydrate_file};
-use sync_core::state::lock::{EntryRuntimeState, PathLockManager};
+use sync_core::state::lock::PathLockManager;
 use sync_core::state::machine::FileState;
 use sync_core::{FetchContext, RemoteStorage};
 use tokio::sync::mpsc::UnboundedSender;
@@ -221,9 +221,17 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
             return;
         };
 
+        let parent_ino = if dir_path.is_empty() {
+            ROOT_INO
+        } else if let Some((parent, _)) = dir_path.rsplit_once('/') {
+            self.inodes.get_or_assign(parent)
+        } else {
+            ROOT_INO
+        };
+
         let mut entries: Vec<(u64, FileType, String)> = vec![
             (ino, FileType::Directory, ".".into()),
-            (ROOT_INO, FileType::Directory, "..".into()),
+            (parent_ino, FileType::Directory, "..".into()),
         ];
 
         for rec in children {
@@ -264,13 +272,17 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
         };
         let trunc = (flags & libc::O_TRUNC) != 0;
         if trunc {
-            if let Ok(f) = OpenOptions::new().write(true).truncate(true).open(&cache_path) {
-                let _ = f.sync_all();
+            match OpenOptions::new().write(true).truncate(true).open(&cache_path) {
+                Ok(f) => {
+                    let _ = f.sync_all();
+                }
+                Err(_) => {
+                    reply.error(libc::EIO);
+                    return;
+                }
             }
             let _ = self.db.set_state(&norm_path, FileState::Dirty);
-            let mut rt = self.locks.get(&norm_path).unwrap_or_default();
-            rt.state = FileState::Dirty;
-            self.locks.upsert(norm_path.clone(), rt);
+            self.locks.set_state(&norm_path, FileState::Dirty);
         }
 
         self.locks.inc_reader(&norm_path);
@@ -323,17 +335,12 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
             last_accessed_at: now,
         };
         if self.db.upsert(&rec).is_err() {
+            let _ = std::fs::remove_file(&cache_path);
             reply.error(libc::EIO);
             return;
         }
-        self.locks.upsert(
-            norm_path.clone(),
-            EntryRuntimeState {
-                state: FileState::Dirty,
-                open_readers: 1,
-                ..Default::default()
-            },
-        );
+        self.locks.set_state(&norm_path, FileState::Dirty);
+        self.locks.inc_reader(&norm_path);
 
         let ino = self.inodes.get_or_assign(&norm_path);
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
@@ -359,6 +366,10 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
         let Some(handle) = self.handles.get(&fh) else {
             reply.error(libc::EBADF);
             return;
@@ -368,7 +379,7 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
             return;
         };
         let mut buf = vec![0u8; size as usize];
-        match file.read_at(&mut buf, offset.max(0) as u64) {
+        match file.read_at(&mut buf, offset as u64) {
             Ok(n) => reply.data(&buf[..n]),
             Err(_) => reply.error(libc::EIO),
         }
@@ -386,6 +397,10 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        if offset < 0 {
+            reply.error(libc::EINVAL);
+            return;
+        }
         let Some(mut handle) = self.handles.get_mut(&fh) else {
             reply.error(libc::EBADF);
             return;
@@ -394,15 +409,13 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
             reply.error(libc::EIO);
             return;
         };
-        match file.write_at(data, offset.max(0) as u64) {
+        match file.write_at(data, offset as u64) {
             Ok(written) => {
                 handle.modified = true;
                 let norm_path = handle.norm_path.clone();
                 drop(handle);
                 let _ = self.db.set_state(&norm_path, FileState::Dirty);
-                let mut rt = self.locks.get(&norm_path).unwrap_or_default();
-                rt.state = FileState::Dirty;
-                self.locks.upsert(norm_path, rt);
+                self.locks.set_state(&norm_path, FileState::Dirty);
                 reply.written(written as u32);
             }
             Err(_) => reply.error(libc::EIO),
@@ -443,17 +456,21 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
                     return;
                 }
             };
-            if let Ok(f) = OpenOptions::new().write(true).open(&cache_path) {
-                if f.set_len(new_size).is_err() {
+            match OpenOptions::new().write(true).open(&cache_path) {
+                Ok(f) => {
+                    if f.set_len(new_size).is_err() {
+                        reply.error(libc::EIO);
+                        return;
+                    }
+                    let _ = f.sync_all();
+                }
+                Err(_) => {
                     reply.error(libc::EIO);
                     return;
                 }
-                let _ = f.sync_all();
             }
             let _ = self.db.set_state(&norm_path, FileState::Dirty);
-            let mut rt = self.locks.get(&norm_path).unwrap_or_default();
-            rt.state = FileState::Dirty;
-            self.locks.upsert(norm_path.clone(), rt);
+            self.locks.set_state(&norm_path, FileState::Dirty);
             let _ = self.writeback_tx.send(norm_path.clone());
         }
         match self.db.get(&norm_path) {
@@ -499,16 +516,15 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
                 debug!(path = %handle.norm_path, "queued modified file for writeback");
                 let _ = self.writeback_tx.send(handle.norm_path.clone());
             } else if remaining == 0 {
-                // PendingDehydrate だった場合はクローズ完了で安全に殻へ戻す
+                // PendingDehydrate だった場合はクローズ完了で安全に殻へ戻す (DB更新後にキャッシュ削除)
                 if let Ok(Some(rec)) = self.db.get(&handle.norm_path) {
                     if rec.state == FileState::PendingDehydrate {
-                        if let Some(ref uuid) = rec.cache_uuid {
-                            let _ = std::fs::remove_file(self.cache_dir.join(uuid));
-                        }
-                        let _ = self.db.clear_cache_to_placeholder(&handle.norm_path);
-                        if let Some(mut rt) = self.locks.get(&handle.norm_path) {
-                            rt.state = FileState::Placeholder;
-                            self.locks.upsert(handle.norm_path.clone(), rt);
+                        if self.db.clear_cache_to_placeholder(&handle.norm_path).is_ok() {
+                            self.locks
+                                .update_state_if_present(&handle.norm_path, FileState::Placeholder);
+                            if let Some(ref uuid) = rec.cache_uuid {
+                                let _ = std::fs::remove_file(self.cache_dir.join(uuid));
+                            }
                         }
                     }
                 }
@@ -554,21 +570,32 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
             reply.error(libc::ENOENT);
             return;
         };
-        if self.locks.check_mutation_allowed(&norm_path).is_err() {
+        if self.locks.check_mutation_allowed(&norm_path).is_err()
+            || self.locks.has_active_readers_or_holds(&norm_path)
+        {
             reply.error(libc::EBUSY);
             return;
         }
-        if let Ok(Some(rec)) = self.db.get(&norm_path) {
-            if let Some(ref uuid) = rec.cache_uuid {
-                let _ = std::fs::remove_file(self.cache_dir.join(uuid));
-            }
-        }
+        let cache_uuid = self
+            .db
+            .get(&norm_path)
+            .ok()
+            .flatten()
+            .and_then(|rec| rec.cache_uuid);
+
         if self.remote.delete(Path::new(&norm_path)).is_err() {
             reply.error(libc::EIO);
             return;
         }
-        let _ = self.db.delete(&norm_path);
+        if self.db.delete(&norm_path).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        self.locks.remove_prefix(&norm_path);
         self.inodes.remove_path(&norm_path);
+        if let Some(uuid) = cache_uuid {
+            let _ = std::fs::remove_file(self.cache_dir.join(uuid));
+        }
         reply.ok();
     }
 
@@ -588,8 +615,15 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
                 return;
             }
         }
-        let _ = self.remote.delete(Path::new(&norm_path));
-        let _ = self.db.delete(&norm_path);
+        if self.remote.delete(Path::new(&norm_path)).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        if self.db.delete(&norm_path).is_err() {
+            reply.error(libc::EIO);
+            return;
+        }
+        self.locks.remove_prefix(&norm_path);
         self.inodes.remove_path(&norm_path);
         reply.ok();
     }
@@ -628,7 +662,18 @@ impl<R: RemoteStorage + 'static> Filesystem for ShamFuseFs<R> {
             reply.error(libc::EIO);
             return;
         }
+        self.locks.rename_prefix(&old_path, &new_path);
         self.inodes.rename_prefix(&old_path, &new_path);
+        // オープン中のハンドルが指すパスも追従更新
+        let old_prefix = format!("{}/", old_path.trim_end_matches('/'));
+        let new_prefix = format!("{}/", new_path.trim_end_matches('/'));
+        for mut h in self.handles.iter_mut() {
+            if h.norm_path == old_path {
+                h.norm_path = new_path.clone();
+            } else if let Some(rest) = h.norm_path.strip_prefix(&old_prefix) {
+                h.norm_path = format!("{new_prefix}{rest}");
+            }
+        }
         reply.ok();
     }
 }

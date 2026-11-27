@@ -5,3 +5,4 @@ config.toml
 *.db-shm
 *.db-wal
 .DS_Store
+.aider*

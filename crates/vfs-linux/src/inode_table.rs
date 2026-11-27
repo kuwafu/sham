@@ -34,10 +34,14 @@ impl InodeTable {
         if let Some(existing) = self.path_to_ino.get(norm_path) {
             return *existing;
         }
-        let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
-        self.path_to_ino.insert(norm_path.to_string(), ino);
-        self.ino_to_path.insert(ino, norm_path.to_string());
-        ino
+        *self
+            .path_to_ino
+            .entry(norm_path.to_string())
+            .or_insert_with(|| {
+                let ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
+                self.ino_to_path.insert(ino, norm_path.to_string());
+                ino
+            })
     }
 
     pub fn path_of(&self, ino: u64) -> Option<String> {

@@ -77,7 +77,7 @@ where
         .get(norm_path)?
         .ok_or_else(|| SyncError::Config(format!("unknown record for writeback: {norm_path}")))?;
 
-    if rec.state != FileState::Dirty {
+    if rec.is_dir || rec.state != FileState::Dirty {
         return Ok(WritebackOutcome::SkippedNotDirty);
     }
 
@@ -100,10 +100,7 @@ where
 
     // 状態遷移: Dirty -> Syncing
     db.set_state(norm_path, FileState::Syncing)?;
-    if let Some(mut rt) = locks.get(norm_path) {
-        rt.state = FileState::Syncing;
-        locks.upsert(norm_path.to_string(), rt);
-    }
+    locks.set_state(norm_path, FileState::Syncing);
 
     let baseline = if rec.remote_mtime > 0 || rec.remote_size > 0 {
         Some(FileMeta {
@@ -127,8 +124,9 @@ where
     let tmp_token = Uuid::new_v4().simple().to_string();
     let tmp_rel = make_tmp_sync_path(norm_path, &tmp_token);
 
-    // ② `.tmp_sync_` へ転送
+    // ② `.tmp_sync_` へ転送（失敗時はリモートの残骸をベストエフォート削除）
     if let Err(e) = remote.upload_tmp(&local_cache_path, &tmp_rel) {
+        let _ = remote.delete(&tmp_rel);
         rollback_to_dirty(db, locks, norm_path);
         return Err(e);
     }
@@ -149,7 +147,9 @@ where
     let conflict_detected = is_remote_mutated(&baseline, &pre_stat, &post_stat);
 
     if conflict_detected {
-        let conflict_path = make_conflict_path(norm_path, conflict_stamp);
+        // 同一秒内の複数競合による上書きを防ぐため短いランダム識別子を付与
+        let unique_stamp = format!("{conflict_stamp}_{}", &tmp_token[..6]);
+        let conflict_path = make_conflict_path(norm_path, &unique_stamp);
         warn!(
             path = %norm_path,
             conflict_path = %conflict_path,
@@ -157,8 +157,7 @@ where
         );
         match remote.rename_atomic(&tmp_rel, Path::new(&conflict_path)) {
             Ok(_) => {
-                // 元ファイルはサーバー正本を尊重するため Placeholder へ戻す（退避済みなのでロストなし）
-                let _ = std::fs::remove_file(&local_cache_path);
+                // 元ファイルはサーバー正本を尊重するため Placeholder へ戻す（DB更新成功後にキャッシュ削除）
                 if let Some(latest) = post_stat {
                     rec.remote_size = latest.size;
                     rec.remote_mtime = latest.mtime_sec;
@@ -166,10 +165,8 @@ where
                 rec.cache_uuid = None;
                 rec.state = FileState::Placeholder;
                 db.upsert(&rec)?;
-                if let Some(mut rt) = locks.get(norm_path) {
-                    rt.state = FileState::Placeholder;
-                    locks.upsert(norm_path.to_string(), rt);
-                }
+                locks.update_state_if_present(norm_path, FileState::Placeholder);
+                let _ = std::fs::remove_file(&local_cache_path);
                 return Ok(WritebackOutcome::Conflicted {
                     norm_path: norm_path.to_string(),
                     conflict_path,
@@ -190,10 +187,7 @@ where
             rec.remote_size = confirmed.size;
             rec.remote_mtime = confirmed.mtime_sec;
             db.upsert(&rec)?;
-            if let Some(mut rt) = locks.get(norm_path) {
-                rt.state = FileState::Clean;
-                locks.upsert(norm_path.to_string(), rt);
-            }
+            locks.set_state(norm_path, FileState::Clean);
             info!(path = %norm_path, size = confirmed.size, "atomic writeback succeeded");
             Ok(WritebackOutcome::Synced {
                 norm_path: norm_path.to_string(),
@@ -221,10 +215,7 @@ pub fn writeback_file<R: RemoteStorage>(
 
 fn rollback_to_dirty(db: &StateDb, locks: &PathLockManager, norm_path: &str) {
     let _ = db.set_state(norm_path, FileState::Dirty);
-    if let Some(mut rt) = locks.get(norm_path) {
-        rt.state = FileState::Dirty;
-        locks.upsert(norm_path.to_string(), rt);
-    }
+    locks.set_state(norm_path, FileState::Dirty);
 }
 
 fn is_remote_mutated(
@@ -258,15 +249,53 @@ pub enum PendingDeleteOutcome {
     Deleted,
     AlreadyDeleted,
     AbortedRemoteModified,
+    AbortedLocalRecreated,
+    AbortedLocalHeld,
+    AbortedUnknownBaseline,
 }
 
-/// Route B Step 4: リモート最新 stat とベースラインの一致を確認したうえで安全に削除実行。
-/// リモート側が新しく書き換わっていた場合は削除を中止し、Reconcile で雲マーク復元させる。
+/// Route B Step 4: ローカル再作成・Hold・ベースライン・型一致 (`is_dir`) とリモート最新 stat を
+/// 検証したうえで安全に削除実行。不整合やベースライン不明時は削除を中止する。
 pub fn execute_pending_delete<R: RemoteStorage>(
     remote: &R,
     db: &StateDb,
+    locks: &PathLockManager,
     entry: &PendingDeleteRecord,
 ) -> Result<PendingDeleteOutcome> {
+    // 1. ローカル側で同名エントリ（またはディレクトリ配下）が再作成されていれば中止
+    if db.get(&entry.norm_path)?.is_some()
+        || (entry.is_dir && !db.list_direct_children(&entry.norm_path)?.is_empty())
+    {
+        warn!(
+            path = %entry.norm_path,
+            "aborted remote delete because path was recreated locally"
+        );
+        db.remove_pending_delete(&entry.norm_path)?;
+        return Ok(PendingDeleteOutcome::AbortedLocalRecreated);
+    }
+
+    // 2. Hold 中・オープン中・Dirty/Syncing 等の変更ブロックがあれば中止
+    if locks.check_mutation_allowed(&entry.norm_path).is_err()
+        || locks.has_active_readers_or_holds(&entry.norm_path)
+    {
+        warn!(
+            path = %entry.norm_path,
+            "aborted remote delete because path is held or busy locally"
+        );
+        db.remove_pending_delete(&entry.norm_path)?;
+        return Ok(PendingDeleteOutcome::AbortedLocalHeld);
+    }
+
+    // 3. ベースライン不明 (base_mtime == 0 && base_size == 0) のままリモート削除しない
+    if entry.base_mtime == 0 && entry.base_size == 0 {
+        warn!(
+            path = %entry.norm_path,
+            "aborted remote delete because baseline metadata is unknown (size=0, mtime=0)"
+        );
+        db.remove_pending_delete(&entry.norm_path)?;
+        return Ok(PendingDeleteOutcome::AbortedUnknownBaseline);
+    }
+
     let rel = Path::new(&entry.norm_path);
     match remote.stat(rel)? {
         None => {
@@ -275,14 +304,24 @@ pub fn execute_pending_delete<R: RemoteStorage>(
             Ok(PendingDeleteOutcome::AlreadyDeleted)
         }
         Some(cur) => {
+            // 4. 型一致 (is_dir) とベースライン一致を検証
+            if entry.is_dir != cur.is_dir {
+                warn!(
+                    path = %entry.norm_path,
+                    expected_dir = entry.is_dir,
+                    remote_dir = cur.is_dir,
+                    "aborted remote delete due to file/directory type mismatch"
+                );
+                db.remove_pending_delete(&entry.norm_path)?;
+                return Ok(PendingDeleteOutcome::AbortedRemoteModified);
+            }
+
             let baseline = FileMeta {
                 size: entry.base_size,
                 mtime_sec: entry.base_mtime,
                 is_dir: entry.is_dir,
             };
-            let matches = if entry.is_dir && cur.is_dir {
-                true
-            } else if entry.base_mtime == 0 && entry.base_size == 0 {
+            let matches = if entry.is_dir {
                 true
             } else {
                 baseline.matches_within(&cur, MTIME_TOLERANCE_SEC)
@@ -312,6 +351,79 @@ pub fn execute_pending_delete<R: RemoteStorage>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::repo::FileRecord;
+    use crate::RemoteEntry;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct FakeRemote {
+        entries: Mutex<HashMap<String, FileMeta>>,
+        deleted: Mutex<Vec<String>>,
+        fail_upload: bool,
+    }
+
+    impl FakeRemote {
+        fn new(items: Vec<(&str, FileMeta)>) -> Self {
+            let map = items
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            Self {
+                entries: Mutex::new(map),
+                deleted: Mutex::new(Vec::new()),
+                fail_upload: false,
+            }
+        }
+    }
+
+    impl RemoteStorage for FakeRemote {
+        fn check_sentinel(&self, _sentinel: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn stat(&self, rel_path: &Path) -> Result<Option<FileMeta>> {
+            let key = rel_path.to_string_lossy().replace('\\', "/");
+            Ok(self.entries.lock().unwrap().get(&key).cloned())
+        }
+        fn list_recursive(&self) -> Result<Vec<RemoteEntry>> {
+            Ok(Vec::new())
+        }
+        fn download_to(&self, _rel_path: &Path, _dest: &Path) -> Result<FileMeta> {
+            unimplemented!()
+        }
+        fn upload_tmp(&self, _src: &Path, tmp_rel_path: &Path) -> Result<()> {
+            let key = tmp_rel_path.to_string_lossy().replace('\\', "/");
+            self.entries.lock().unwrap().insert(
+                key,
+                FileMeta {
+                    size: 1,
+                    mtime_sec: 100,
+                    is_dir: false,
+                },
+            );
+            if self.fail_upload {
+                return Err(SyncError::Offline("simulated upload failure".into()));
+            }
+            Ok(())
+        }
+        fn rename_atomic(&self, from_rel: &Path, to_rel: &Path) -> Result<FileMeta> {
+            let from = from_rel.to_string_lossy().replace('\\', "/");
+            let to = to_rel.to_string_lossy().replace('\\', "/");
+            let mut m = self.entries.lock().unwrap();
+            let meta = m.remove(&from).unwrap_or(FileMeta {
+                size: 1,
+                mtime_sec: 100,
+                is_dir: false,
+            });
+            m.insert(to, meta.clone());
+            Ok(meta)
+        }
+        fn delete(&self, rel_path: &Path) -> Result<()> {
+            let key = rel_path.to_string_lossy().replace('\\', "/");
+            self.entries.lock().unwrap().remove(&key);
+            self.deleted.lock().unwrap().push(key);
+            Ok(())
+        }
+    }
 
     #[test]
     fn formats_conflict_paths_cleanly() {
@@ -327,5 +439,197 @@ mod tests {
             make_conflict_path("dir/.env", "20261125"),
             "dir/.env (conflict_20261125)"
         );
+    }
+
+    #[test]
+    fn pending_delete_aborts_on_recreation_hold_type_mismatch_and_unknown_baseline() {
+        let db = StateDb::open_in_memory().unwrap();
+        let locks = PathLockManager::new();
+        let meta_file = FileMeta {
+            size: 128,
+            mtime_sec: 1_700_000_000,
+            is_dir: false,
+        };
+        let meta_dir = FileMeta {
+            size: 0,
+            mtime_sec: 1_700_000_000,
+            is_dir: true,
+        };
+        let remote = FakeRemote::new(vec![
+            ("recreated.txt", meta_file.clone()),
+            ("held.txt", meta_file.clone()),
+            ("type_mismatch", meta_dir.clone()),
+            ("unknown_base.txt", meta_file.clone()),
+            ("valid.txt", meta_file.clone()),
+        ]);
+
+        // 1) ローカル側で再作成済み -> 削除中止
+        db.upsert(&FileRecord {
+            norm_path: "recreated.txt".into(),
+            is_dir: false,
+            cache_uuid: None,
+            state: FileState::Dirty,
+            is_pinned: false,
+            remote_size: 128,
+            remote_mtime: 1_700_000_000,
+            last_accessed_at: 1_700_000_000,
+        })
+        .unwrap();
+        let pd1 = PendingDeleteRecord {
+            norm_path: "recreated.txt".into(),
+            is_dir: false,
+            base_size: 128,
+            base_mtime: 1_700_000_000,
+            queued_at: 1_700_000_001,
+        };
+        db.enqueue_pending_delete(&pd1).unwrap();
+        assert_eq!(
+            execute_pending_delete(&remote, &db, &locks, &pd1).unwrap(),
+            PendingDeleteOutcome::AbortedLocalRecreated
+        );
+        assert!(remote.stat(Path::new("recreated.txt")).unwrap().is_some());
+
+        // 2) Hold 中 -> 削除中止
+        locks.acquire_hold("held.txt");
+        let pd2 = PendingDeleteRecord {
+            norm_path: "held.txt".into(),
+            is_dir: false,
+            base_size: 128,
+            base_mtime: 1_700_000_000,
+            queued_at: 1_700_000_001,
+        };
+        db.enqueue_pending_delete(&pd2).unwrap();
+        assert_eq!(
+            execute_pending_delete(&remote, &db, &locks, &pd2).unwrap(),
+            PendingDeleteOutcome::AbortedLocalHeld
+        );
+        assert!(remote.stat(Path::new("held.txt")).unwrap().is_some());
+
+        // 3) 型不一致 (file vs dir) -> 削除中止
+        let pd3 = PendingDeleteRecord {
+            norm_path: "type_mismatch".into(),
+            is_dir: false,
+            base_size: 128,
+            base_mtime: 1_700_000_000,
+            queued_at: 1_700_000_001,
+        };
+        db.enqueue_pending_delete(&pd3).unwrap();
+        assert_eq!(
+            execute_pending_delete(&remote, &db, &locks, &pd3).unwrap(),
+            PendingDeleteOutcome::AbortedRemoteModified
+        );
+        assert!(remote.stat(Path::new("type_mismatch")).unwrap().is_some());
+
+        // 4) ベースライン不明 (base_size == 0 && base_mtime == 0) -> 削除中止
+        let pd4 = PendingDeleteRecord {
+            norm_path: "unknown_base.txt".into(),
+            is_dir: false,
+            base_size: 0,
+            base_mtime: 0,
+            queued_at: 1_700_000_001,
+        };
+        db.enqueue_pending_delete(&pd4).unwrap();
+        assert_eq!(
+            execute_pending_delete(&remote, &db, &locks, &pd4).unwrap(),
+            PendingDeleteOutcome::AbortedUnknownBaseline
+        );
+        assert!(remote.stat(Path::new("unknown_base.txt")).unwrap().is_some());
+
+        // 5) 条件一致時のみ正常削除
+        let pd5 = PendingDeleteRecord {
+            norm_path: "valid.txt".into(),
+            is_dir: false,
+            base_size: 128,
+            base_mtime: 1_700_000_000,
+            queued_at: 1_700_000_001,
+        };
+        db.enqueue_pending_delete(&pd5).unwrap();
+        assert_eq!(
+            execute_pending_delete(&remote, &db, &locks, &pd5).unwrap(),
+            PendingDeleteOutcome::Deleted
+        );
+        assert!(remote.stat(Path::new("valid.txt")).unwrap().is_none());
+    }
+
+    #[test]
+    fn writeback_skips_dir_cleans_up_failed_tmp_and_avoids_same_second_conflict_collision() {
+        let base = std::env::temp_dir().join(format!("sham_wb_unit_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = StateDb::open_in_memory().unwrap();
+        let locks = PathLockManager::new();
+
+        // 1) is_dir はスキップ
+        db.upsert(&FileRecord {
+            norm_path: "folder".into(),
+            is_dir: true,
+            cache_uuid: None,
+            state: FileState::Dirty,
+            is_pinned: false,
+            remote_size: 0,
+            remote_mtime: 100,
+            last_accessed_at: 100,
+        })
+        .unwrap();
+        let remote_ok = FakeRemote::new(vec![]);
+        assert_eq!(
+            writeback_file(&remote_ok, &db, &locks, &base, "folder", "1700000000").unwrap(),
+            WritebackOutcome::SkippedNotDirty
+        );
+
+        // 2) upload_tmp 失敗時に .tmp_sync_* 削除が試行される
+        let cache_id = "u-fail";
+        std::fs::write(base.join(cache_id), b"payload").unwrap();
+        db.upsert(&FileRecord {
+            norm_path: "doc.txt".into(),
+            is_dir: false,
+            cache_uuid: Some(cache_id.into()),
+            state: FileState::Dirty,
+            is_pinned: false,
+            remote_size: 0,
+            remote_mtime: 0,
+            last_accessed_at: 100,
+        })
+        .unwrap();
+        let mut remote_fail = FakeRemote::new(vec![]);
+        remote_fail.fail_upload = true;
+        assert!(writeback_file(&remote_fail, &db, &locks, &base, "doc.txt", "1700000000").is_err());
+        let deleted_tmps = remote_fail.deleted.lock().unwrap().clone();
+        assert_eq!(deleted_tmps.len(), 1);
+        assert!(deleted_tmps[0].starts_with(".tmp_sync_"));
+
+        // 3) 同一秒スタンプで2回競合しても別ファイル名へ退避される
+        let remote_conflict = FakeRemote::new(vec![(
+            "note.md",
+            FileMeta {
+                size: 999,
+                mtime_sec: 1_700_000_500,
+                is_dir: false,
+            },
+        )]);
+        let mut paths = Vec::new();
+        for i in 0..2 {
+            let cid = format!("u-conf-{i}");
+            std::fs::write(base.join(&cid), format!("local edit {i}")).unwrap();
+            db.upsert(&FileRecord {
+                norm_path: "note.md".into(),
+                is_dir: false,
+                cache_uuid: Some(cid),
+                state: FileState::Dirty,
+                is_pinned: false,
+                remote_size: 10,
+                remote_mtime: 1_700_000_000,
+                last_accessed_at: 100,
+            })
+            .unwrap();
+            match writeback_file(&remote_conflict, &db, &locks, &base, "note.md", "1700000999").unwrap() {
+                WritebackOutcome::Conflicted { conflict_path, .. } => paths.push(conflict_path),
+                other => panic!("expected Conflicted, got {other:?}"),
+            }
+        }
+        assert_ne!(paths[0], paths[1]);
+        assert!(paths[0].starts_with("note (conflict_1700000999_"));
+        assert!(paths[1].starts_with("note (conflict_1700000999_"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

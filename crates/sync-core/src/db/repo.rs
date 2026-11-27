@@ -1,9 +1,23 @@
 use crate::db::schema::init_connection;
 use crate::error::Result;
 use crate::state::machine::FileState;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 use std::sync::Mutex;
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRecord {
@@ -220,20 +234,26 @@ impl StateDb {
             .collect())
     }
 
-    /// 単体またはディレクトリ配下の norm_path をまとめてリネームする
+    /// 単体またはディレクトリ配下の norm_path をまとめてリネームする (トランザクション保護 + LIKEエスケープ)
     pub fn rename_prefix(&self, old_path: &str, new_path: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if old_path == new_path {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let old_prefix = format!("{}/", old_path.trim_end_matches('/'));
         let new_prefix = format!("{}/", new_path.trim_end_matches('/'));
+        let like_pat = format!("{}%", escape_like(&old_prefix));
 
-        let mut stmt = conn.prepare(
-            "SELECT norm_path FROM entries WHERE norm_path = ?1 OR norm_path LIKE ?2",
-        )?;
-        let like_pat = format!("{old_prefix}%");
-        let targets: Vec<String> = stmt
-            .query_map(params![old_path, like_pat], |r| r.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT norm_path FROM entries WHERE norm_path = ?1 OR norm_path LIKE ?2 ESCAPE '\\'",
+            )?;
+            let rows = stmt
+                .query_map(params![old_path, like_pat], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
 
         for t in targets {
             let updated = if t == old_path {
@@ -243,11 +263,12 @@ impl StateDb {
             } else {
                 continue;
             };
-            conn.execute(
-                "UPDATE entries SET norm_path = ?1 WHERE norm_path = ?2",
+            tx.execute(
+                "UPDATE OR REPLACE entries SET norm_path = ?1 WHERE norm_path = ?2",
                 params![updated, t],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -268,9 +289,10 @@ impl StateDb {
 
     pub fn delete_prefix(&self, norm_path: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let like_pat = format!("{}/%", norm_path.trim_end_matches('/'));
+        let prefix = format!("{}/", norm_path.trim_end_matches('/'));
+        let like_pat = format!("{}%", escape_like(&prefix));
         let affected = conn.execute(
-            "DELETE FROM entries WHERE norm_path = ?1 OR norm_path LIKE ?2",
+            "DELETE FROM entries WHERE norm_path = ?1 OR norm_path LIKE ?2 ESCAPE '\\'",
             params![norm_path, like_pat],
         )?;
         Ok(affected)
@@ -399,5 +421,49 @@ mod tests {
         let evictable = db.list_lru_evictable().unwrap();
         let paths: Vec<&str> = evictable.iter().map(|r| r.norm_path.as_str()).collect();
         assert_eq!(paths, vec!["tmp/old.pdf", "tmp/new.pdf"]);
+    }
+
+    #[test]
+    fn rename_and_delete_prefix_escape_like_wildcards() {
+        let db = StateDb::open_in_memory().unwrap();
+        let make_rec = |path: &str, is_dir: bool| FileRecord {
+            norm_path: path.into(),
+            is_dir,
+            cache_uuid: None,
+            state: FileState::Placeholder,
+            is_pinned: false,
+            remote_size: 10,
+            remote_mtime: 100,
+            last_accessed_at: 100,
+        };
+
+        // `_` や `%` を含むディレクトリと、ワイルドカード誤爆しやすい別ディレクトリ
+        for (p, is_dir) in [
+            ("proj_1", true),
+            ("proj_1/a.txt", false),
+            ("projX1", true),
+            ("projX1/keep.txt", false),
+            ("100%", true),
+            ("100%/report.pdf", false),
+            ("1000/keep_pct.pdf", false),
+        ] {
+            db.upsert(&make_rec(p, is_dir)).unwrap();
+        }
+
+        // `proj_1` のリネームで `projX1` が誤爆しないこと
+        db.rename_prefix("proj_1", "proj_renamed").unwrap();
+        assert!(db.get("proj_1").unwrap().is_none());
+        assert!(db.get("proj_1/a.txt").unwrap().is_none());
+        assert!(db.get("proj_renamed").unwrap().is_some());
+        assert!(db.get("proj_renamed/a.txt").unwrap().is_some());
+        assert!(db.get("projX1").unwrap().is_some());
+        assert!(db.get("projX1/keep.txt").unwrap().is_some());
+
+        // `100%` の削除で `1000/keep_pct.pdf` が誤爆しないこと
+        let deleted = db.delete_prefix("100%").unwrap();
+        assert_eq!(deleted, 2);
+        assert!(db.get("100%").unwrap().is_none());
+        assert!(db.get("100%/report.pdf").unwrap().is_none());
+        assert!(db.get("1000/keep_pct.pdf").unwrap().is_some());
     }
 }

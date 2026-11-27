@@ -42,16 +42,13 @@ pub fn evict_lru_until(
         if let Some(ref uuid) = rec.cache_uuid {
             let p = cache_dir.join(uuid);
             let actual_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(rec.remote_size);
+            db.clear_cache_to_placeholder(&rec.norm_path)?;
+            locks.update_state_if_present(&rec.norm_path, FileState::Placeholder);
             if p.exists() {
                 if let Err(e) = std::fs::remove_file(&p) {
                     warn!(path = %rec.norm_path, error = %e, "failed to remove cache file during LRU");
                     continue;
                 }
-            }
-            db.clear_cache_to_placeholder(&rec.norm_path)?;
-            if let Some(mut rt) = locks.get(&rec.norm_path) {
-                rt.state = FileState::Placeholder;
-                locks.upsert(rec.norm_path.clone(), rt);
             }
             report.freed_bytes = report.freed_bytes.saturating_add(actual_len);
             report.evicted_paths.push(rec.norm_path);

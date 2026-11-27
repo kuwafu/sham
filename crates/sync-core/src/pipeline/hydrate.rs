@@ -1,7 +1,7 @@
 use crate::db::repo::StateDb;
 use crate::error::{Result, SyncError};
 use crate::pipeline::purge::evict_lru_until;
-use crate::state::lock::{EntryRuntimeState, PathLockManager};
+use crate::state::lock::PathLockManager;
 use crate::state::machine::FileState;
 use crate::{FetchContext, RemoteStorage};
 use std::path::{Path, PathBuf};
@@ -83,7 +83,69 @@ pub fn hydrate_file<R, F>(
     ctx: FetchContext,
     min_free_bytes: u64,
     now_sec: i64,
+    get_free_bytes: F,
+) -> Result<HydrateResult>
+where
+    R: RemoteStorage,
+    F: FnMut(&Path) -> Result<u64>,
+{
+    hydrate_file_inner(
+        remote,
+        db,
+        locks,
+        cache_dir,
+        norm_path,
+        ctx,
+        min_free_bytes,
+        now_sec,
+        get_free_bytes,
+        false,
+    )
+}
+
+/// Pin留めファイルの裏再ダウンロード用: Clean でもキャッシュを最新リモートで強制更新する（Dirty は保護）。
+#[allow(clippy::too_many_arguments)]
+pub fn rehydrate_file<R, F>(
+    remote: &R,
+    db: &StateDb,
+    locks: &PathLockManager,
+    cache_dir: &Path,
+    norm_path: &str,
+    ctx: FetchContext,
+    min_free_bytes: u64,
+    now_sec: i64,
+    get_free_bytes: F,
+) -> Result<HydrateResult>
+where
+    R: RemoteStorage,
+    F: FnMut(&Path) -> Result<u64>,
+{
+    hydrate_file_inner(
+        remote,
+        db,
+        locks,
+        cache_dir,
+        norm_path,
+        ctx,
+        min_free_bytes,
+        now_sec,
+        get_free_bytes,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hydrate_file_inner<R, F>(
+    remote: &R,
+    db: &StateDb,
+    locks: &PathLockManager,
+    cache_dir: &Path,
+    norm_path: &str,
+    ctx: FetchContext,
+    min_free_bytes: u64,
+    now_sec: i64,
     mut get_free_bytes: F,
+    force_refresh: bool,
 ) -> Result<HydrateResult>
 where
     R: RemoteStorage,
@@ -103,8 +165,11 @@ where
         return Err(SyncError::Config(format!("cannot hydrate directory: {norm_path}")));
     }
 
-    // すでに実体があり Clean または Dirty ならそのまま返す
-    if matches!(rec.state, FileState::Clean | FileState::Dirty) {
+    // Dirty はローカル正本を保護（force_refresh でも上書きしない）。
+    // Clean は force_refresh == false の場合のみ既存キャッシュをそのまま返す。
+    let can_reuse = rec.state == FileState::Dirty
+        || (!force_refresh && rec.state == FileState::Clean);
+    if can_reuse {
         if let Some(ref uuid) = rec.cache_uuid {
             let p = cache_dir.join(uuid);
             if p.is_file() {
@@ -138,10 +203,7 @@ where
             "low disk space before hydrate; triggering LRU purge"
         );
         let purge = evict_lru_until(db, locks, cache_dir, shortfall)?;
-        let free_after = get_free_bytes(cache_dir)?.saturating_add(purge.freed_bytes);
-        // 実機では get_free_bytes 自体が削除後を反映するため、再計測との最小値ではなく再計測を優先
         let effective_free = get_free_bytes(cache_dir)?.max(free_now.saturating_add(purge.freed_bytes));
-        let _ = free_after;
         if effective_free < required_free {
             return Err(SyncError::DiskFull);
         }
@@ -158,13 +220,17 @@ where
     }
 
     // 転送後 stat 一致検証（ダウンロード中にサーバー側が上書きされたケースを弾く）
-    let after_meta = match remote.stat(Path::new(norm_path))? {
-        Some(m) => m,
-        None => {
+    let after_meta = match remote.stat(Path::new(norm_path)) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             let _ = std::fs::remove_file(&staging);
             return Err(SyncError::Conflict(format!(
                 "remote file disappeared mid-hydrate: {norm_path}"
             )));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e);
         }
     };
 
@@ -175,26 +241,30 @@ where
         )));
     }
 
-    std::fs::rename(&staging, &final_path)?;
-
-    // 古いキャッシュファイルが残っていれば掃除
-    if let Some(old_uuid) = rec.cache_uuid.as_deref() {
-        if old_uuid != cache_uuid {
-            let _ = std::fs::remove_file(cache_dir.join(old_uuid));
-        }
+    if let Err(e) = std::fs::rename(&staging, &final_path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(SyncError::Io(e));
     }
 
-    rec.cache_uuid = Some(cache_uuid);
+    let old_uuid = rec.cache_uuid.clone();
+    rec.cache_uuid = Some(cache_uuid.clone());
     rec.state = FileState::Clean;
     rec.remote_size = after_meta.size;
     rec.remote_mtime = after_meta.mtime_sec;
     rec.last_accessed_at = now_sec;
-    db.upsert(&rec)?;
+    if let Err(e) = db.upsert(&rec) {
+        let _ = std::fs::remove_file(&final_path);
+        return Err(e);
+    }
 
-    let mut rt = locks.get(norm_path).unwrap_or_default();
-    rt.state = FileState::Clean;
-    rt.is_pinned = rec.is_pinned;
-    locks.upsert(norm_path.to_string(), rt);
+    locks.set_state_and_pin(norm_path, FileState::Clean, rec.is_pinned);
+
+    // 古いキャッシュ実体は DB 更新成功後にのみ削除する
+    if let Some(old_uuid) = old_uuid.as_deref() {
+        if old_uuid != cache_uuid {
+            let _ = std::fs::remove_file(cache_dir.join(old_uuid));
+        }
+    }
 
     info!(path = %norm_path, size = after_meta.size, "hydrated file");
     Ok(HydrateResult {
@@ -207,8 +277,5 @@ where
 
 /// テストや外部起動用に EntryRuntimeState の初期化ヘルパーも公開
 pub fn ensure_runtime_entry(locks: &PathLockManager, norm_path: &str, state: FileState, is_pinned: bool) {
-    let mut rt = locks.get(norm_path).unwrap_or_else(EntryRuntimeState::default);
-    rt.state = state;
-    rt.is_pinned = is_pinned;
-    locks.upsert(norm_path.to_string(), rt);
+    locks.set_state_and_pin(norm_path, state, is_pinned);
 }
