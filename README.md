@@ -132,7 +132,7 @@ shamd --config <PATH> [--foreground]
 host = "100.x.y.z"
 port = 445
 share = "zfs-share"
-username = "kaishin"
+username = "your-username"
 password_env = "SHAM_SMB_PASSWORD"
 sentinel_file = ".vfs_root_marker"
 probe_timeout_ms = 500
