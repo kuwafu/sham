@@ -27,9 +27,12 @@ use windows::Win32::Storage::CloudFilters::{
     CF_CALLBACK_FETCH_DATA_FLAG_EXPLICIT_HYDRATION, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
     CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE, CF_OPERATION_ACK_DELETE_FLAG_NONE,
     CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_PARAMETERS_0_6,
-    CF_OPERATION_PARAMETERS_0_7, CF_OPERATION_TRANSFER_DATA_FLAG_NONE, CF_OPERATION_TYPE,
+    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_PARAMETERS_0_4,
+    CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_PARAMETERS_0_7,
+    CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION, CF_OPERATION_TYPE,
     CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME, CF_OPERATION_TYPE_TRANSFER_DATA,
+    CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
 };
 
 const TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
@@ -277,6 +280,39 @@ fn enqueue_route_b_delete<R: RemoteStorage + 'static>(ctx: &CallbackContext<R>, 
     }
     let _ = ctx.delete_tx.send(norm.to_string());
     info!(path = %norm, "enqueued local deletion to PendingDelete pipeline");
+}
+
+pub unsafe extern "system" fn cb_fetch_placeholders(
+    callback_info: *const CF_CALLBACK_INFO,
+    _callback_params: *const CF_CALLBACK_PARAMETERS,
+) {
+    unsafe {
+        let info = &*callback_info;
+        let path = pcwstr_to_string(info.NormalizedPath);
+        debug!(
+            path = %path,
+            "received FETCH_PLACEHOLDERS callback; returning 0 placeholders with DISABLE_ON_DEMAND_POPULATION"
+        );
+
+        let op_info = make_op_info(info, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
+        let mut op_params = CF_OPERATION_PARAMETERS {
+            ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                + size_of::<CF_OPERATION_PARAMETERS_0_4>()) as u32,
+            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                TransferPlaceholders: CF_OPERATION_PARAMETERS_0_4 {
+                    Flags: CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+                    CompletionStatus: STATUS_SUCCESS,
+                    PlaceholderTotalCount: 0,
+                    PlaceholderArray: std::ptr::null_mut(),
+                    PlaceholderCount: 0,
+                    EntriesProcessed: 0,
+                },
+            },
+        };
+        if let Err(e) = CfExecute(&op_info, &mut op_params) {
+            warn!(path = %path, error = %e, "CfExecute(TRANSFER_PLACEHOLDERS) failed");
+        }
+    }
 }
 
 pub unsafe extern "system" fn cb_fetch_data<R: RemoteStorage + 'static>(

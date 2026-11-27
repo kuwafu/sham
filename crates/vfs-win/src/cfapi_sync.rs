@@ -1,6 +1,6 @@
 use crate::callbacks::{
-    cb_cancel_fetch_data, cb_close_completion, cb_fetch_data, cb_notify_delete, cb_notify_rename,
-    CallbackContext, CandidateEdit,
+    cb_cancel_fetch_data, cb_close_completion, cb_fetch_data, cb_fetch_placeholders,
+    cb_notify_delete, cb_notify_rename, CallbackContext, CandidateEdit,
 };
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
@@ -27,9 +27,10 @@ use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
     CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
-    CfDisconnectSyncRoot, CfRegisterSyncRoot, CfSetInSyncState, CfSetPinState,
-    CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
-    CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE,
+    CfDisconnectSyncRoot, CfGetSyncRootInfoByPath, CfRegisterSyncRoot, CfSetInSyncState,
+    CfSetPinState, CfUnregisterSyncRoot, CfUpdatePlaceholder, CF_CALLBACK_REGISTRATION,
+    CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
+    CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DELETE,
     CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION, CF_CALLBACK_TYPE_NOTIFY_RENAME,
     CF_CONNECTION_KEY, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
     CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
@@ -40,10 +41,12 @@ use windows::Win32::Storage::CloudFilters::{
     CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PIN_STATE_PINNED,
     CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-    CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
-    CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
-    CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES,
-    CF_SYNC_REGISTRATION,
+    CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY,
+    CF_POPULATION_POLICY_ALWAYS_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
+    CF_POPULATION_POLICY_PRIMARY, CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
+    CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE,
+    CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CF_SYNC_ROOT_INFO_STANDARD,
+    CF_SYNC_ROOT_STANDARD_INFO, CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY,
@@ -159,6 +162,55 @@ fn mark_not_content_indexed(dir: &Path) {
     }
 }
 
+fn existing_sync_root_population_policy(root_wide: &[u16]) -> Option<CF_POPULATION_POLICY_PRIMARY> {
+    let buf_words = (std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 1024).div_ceil(8);
+    let mut buf = vec![0u64; buf_words];
+    let mut returned: u32 = 0;
+    let res = unsafe {
+        CfGetSyncRootInfoByPath(
+            PCWSTR(root_wide.as_ptr()),
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * std::mem::size_of::<u64>()) as u32,
+            Some(&mut returned),
+        )
+    };
+    if res.is_ok() && (returned as usize) >= std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>() {
+        let info = unsafe { &*(buf.as_ptr() as *const CF_SYNC_ROOT_STANDARD_INFO) };
+        Some(info.PopulationPolicy.Primary)
+    } else {
+        None
+    }
+}
+
+fn disable_on_demand_population_on_dir(dir: &Path) {
+    let Ok(handle) = open_cf_handle(dir) else {
+        return;
+    };
+    let res = unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            None,
+            None,
+            0,
+            None,
+            CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+            None,
+            None,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if let Err(e) = res {
+        debug!(
+            path = %dir.display(),
+            error = %e,
+            "CfUpdatePlaceholder(DISABLE_ON_DEMAND_POPULATION) on SyncRoot skipped"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mount_cfapi<R: RemoteStorage + 'static>(
     sync_root: &Path,
@@ -203,7 +255,7 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
                 | CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
         },
         Population: CF_POPULATION_POLICY {
-            Primary: CF_POPULATION_POLICY_FULL,
+            Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
             Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
         },
         InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
@@ -211,15 +263,59 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
         PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
     };
 
-    unsafe {
+    // 既存 SyncRoot が旧ポリシー (CF_POPULATION_POLICY_FULL 等) で登録されている場合は
+    // OnDemandPopulation 状態を含めてクリーンに再登録する
+    if let Some(old_policy) = existing_sync_root_population_policy(&root_wide) {
+        if old_policy != CF_POPULATION_POLICY_ALWAYS_FULL {
+            info!(
+                sync_root = %sync_root.display(),
+                old_policy = ?old_policy,
+                "existing SyncRoot uses legacy population policy; unregistering for clean re-registration"
+            );
+            unsafe {
+                if let Err(e) = CfUnregisterSyncRoot(PCWSTR(root_wide.as_ptr())) {
+                    warn!(error = %e, "CfUnregisterSyncRoot failed before policy upgrade");
+                }
+            }
+        }
+    }
+
+    let register_flags = CF_REGISTER_FLAG_UPDATE
+        | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+        | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT;
+
+    let reg_res = unsafe {
         CfRegisterSyncRoot(
             PCWSTR(root_wide.as_ptr()),
             &sync_reg as *const CF_SYNC_REGISTRATION,
             &policies as *const CF_SYNC_POLICIES,
-            CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
+            register_flags,
         )
-        .map_err(|e| SyncError::Io(std::io::Error::other(format!("CfRegisterSyncRoot: {e}"))))?;
+    };
+    if let Err(first_err) = reg_res {
+        warn!(
+            error = %first_err,
+            "CfRegisterSyncRoot update failed; retrying after CfUnregisterSyncRoot"
+        );
+        unsafe {
+            let _ = CfUnregisterSyncRoot(PCWSTR(root_wide.as_ptr()));
+            CfRegisterSyncRoot(
+                PCWSTR(root_wide.as_ptr()),
+                &sync_reg as *const CF_SYNC_REGISTRATION,
+                &policies as *const CF_SYNC_POLICIES,
+                CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+                    | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
+            )
+            .map_err(|e| {
+                SyncError::Io(std::io::Error::other(format!(
+                    "CfRegisterSyncRoot: {e} (initial: {first_err})"
+                )))
+            })?;
+        }
     }
+
+    // ルート自身にも DISABLE_ON_DEMAND_POPULATION を明示適用して旧状態の残留を防ぐ
+    disable_on_demand_population_on_dir(sync_root);
 
     let candidate_edits: Arc<DashMap<String, CandidateEdit>> = Arc::new(DashMap::new());
     let active_fetches: Arc<DashMap<i64, Arc<AtomicBool>>> = Arc::new(DashMap::new());
@@ -242,6 +338,10 @@ pub fn mount_cfapi<R: RemoteStorage + 'static>(
     let ctx_raw = Box::into_raw(ctx) as *mut c_void;
 
     let cb_table = [
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+            Callback: Some(cb_fetch_placeholders),
+        },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_FETCH_DATA,
             Callback: Some(cb_fetch_data::<R>),
