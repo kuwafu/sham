@@ -1,0 +1,298 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 860" width="1280" height="860" role="img" aria-labelledby="title desc">
+  <title id="title">SHAM v1.0.1 System Architecture</title>
+  <desc id="desc">Architecture diagram of SHAM (SMB Hydrated Atomic Mount) v1.0.1 showing Windows cfapi / Linux FUSE thin VFS adapters, SQLite WAL state machine and Nuke and Rebuild, 2-stage stat atomic writeback with conflict protection, sentinel and mass-delete circuit breaker, two-tier trash (SHAM_trash and server .recycle/), Pure Rust SMB3.1.1 worker, and shamctl IPC with self-update.</desc>
+
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Liberation Sans", "Noto Sans", sans-serif; }
+      .font-mono { font-family: "Liberation Mono", "SFMono-Regular", Consolas, Menlo, monospace; }
+      .title-main { font-size: 22px; font-weight: 700; fill: #f0f6fc; }
+      .title-sub { font-size: 12.5px; font-weight: 400; fill: #8b949e; }
+      .col-hdr { font-size: 12px; font-weight: 700; letter-spacing: 0.7px; }
+      .card-hdr { font-size: 13px; font-weight: 700; fill: #f0f6fc; }
+      .body { font-size: 11.2px; fill: #c9d1d9; }
+      .body-bold { font-size: 11.2px; font-weight: 700; fill: #f0f6fc; }
+      .body-muted { font-size: 10.6px; fill: #8b949e; }
+      .body-green { font-size: 11.2px; fill: #56d364; }
+      .body-red { font-size: 11.2px; fill: #ff7b72; }
+      .mono { font-size: 10.6px; fill: #79c0ff; }
+      .mono-red { font-size: 10.6px; fill: #ff7b72; }
+      .pill-txt { font-size: 10.5px; font-weight: 600; }
+      .state-txt { font-size: 10.5px; font-weight: 700; }
+      .arrow-lbl { font-size: 10px; font-weight: 600; fill: #9fb1c8; }
+      .c-blue { fill: #79c0ff; }
+      .c-cyan { fill: #56d4dd; }
+      .c-purple { fill: #d2a8ff; }
+      .c-green { fill: #56d364; }
+      .c-amber { fill: #e3b341; }
+      .c-red { fill: #ff7b72; }
+      .c-light { fill: #c9d1d9; }
+      .c-muted { fill: #8b949e; }
+    </style>
+
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#39c5cf"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#bc8cff"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e3b341"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background (Dark theme self-contained for GitHub Light & Dark modes) -->
+  <rect x="0.75" y="0.75" width="1278.5" height="858.5" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- ================= HEADER ================= -->
+  <text x="28" y="44" class="font-sans title-main">SHAM v1.0.1 — System Architecture</text>
+  <text x="28" y="67" class="font-sans title-sub">SMB Hydrated Atomic Mount  •  Thin VFS Client  •  ZFS Single Source of Truth  •  Redundancy-First Safety</text>
+
+  <!-- Header Badges -->
+  <rect x="822" y="28" width="90" height="24" rx="12" fill="#0f292e" stroke="#2ea4ad" stroke-width="1"/>
+  <text x="867" y="44" text-anchor="middle" class="font-sans pill-txt c-cyan">Pure Rust</text>
+
+  <rect x="920" y="28" width="128" height="24" rx="12" fill="#12263f" stroke="#388bfd" stroke-width="1"/>
+  <text x="984" y="44" text-anchor="middle" class="font-sans pill-txt c-blue">cfapi / FUSE</text>
+
+  <rect x="1056" y="28" width="92" height="24" rx="12" fill="#211833" stroke="#8957e5" stroke-width="1"/>
+  <text x="1102" y="44" text-anchor="middle" class="font-sans pill-txt c-purple">SQLite WAL</text>
+
+  <rect x="1156" y="28" width="100" height="24" rx="12" fill="#12261e" stroke="#2ea043" stroke-width="1"/>
+  <text x="1206" y="44" text-anchor="middle" class="font-sans pill-txt c-green">SMB3.1.1</text>
+
+  <line x1="24" y1="84" x2="1256" y2="84" stroke="#21262d" stroke-width="1.5"/>
+
+  <!-- ================= COLUMN 1: CLIENT INTERFACE & OS VFS ================= -->
+  <rect x="24" y="98" width="308" height="528" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.4"/>
+  <rect x="24" y="98" width="308" height="32" rx="10" fill="#1b2638"/>
+  <rect x="24" y="120" width="308" height="10" fill="#1b2638"/>
+  <line x1="24" y1="130" x2="332" y2="130" stroke="#30363d" stroke-width="1"/>
+  <text x="40" y="119" class="font-sans col-hdr c-blue">CLIENT INTERFACE &amp; OS VFS</text>
+
+  <!-- 1A: User Apps -->
+  <rect x="40" y="144" width="276" height="52" rx="7" fill="#1c2330" stroke="#30363d" stroke-width="1"/>
+  <text x="54" y="165" class="font-sans card-hdr">User Apps / Explorer / Shell</text>
+  <text x="54" y="184" class="font-sans body-muted">Transparent local R/W/Delete on Mount Point</text>
+
+  <!-- Arrow 1A -> 1B -->
+  <line x1="178" y1="196" x2="178" y2="214" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+
+  <!-- 1B: Thin VFS Adapters -->
+  <rect x="40" y="216" width="276" height="150" rx="7" fill="#12263f" stroke="#388bfd" stroke-width="1.3"/>
+  <text x="54" y="237" class="font-sans card-hdr c-blue">Thin OS VFS Adapters</text>
+
+  <rect x="52" y="248" width="252" height="52" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="64" y="267" class="font-sans body-bold">Windows: vfs-win (cfapi / cldflt.sys)</text>
+  <text x="64" y="286" class="font-sans body-muted">Always-Full placeholders • Scanner block</text>
+
+  <rect x="52" y="306" width="252" height="50" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="64" y="325" class="font-sans body-bold">Linux: vfs-linux (FUSE / fuser)</text>
+  <text x="64" y="344" class="font-sans body-muted">Volatile InodeTable • Direct unlink/rename</text>
+
+  <!-- 1C: Local Cache & Tier-1 Trash -->
+  <rect x="40" y="380" width="276" height="104" rx="7" fill="#241c10" stroke="#bb8009" stroke-width="1.2"/>
+  <text x="54" y="401" class="font-sans card-hdr c-amber">Volatile Cache &amp; Tier-1 Trash</text>
+  <text x="54" y="422" class="font-sans body">• cache_dir/&lt;uuid&gt;: Hydrated / Dirty data</text>
+  <text x="54" y="441" class="font-sans body">• SHAM_trash/: ReadOnly copy archive</text>
+  <text x="64" y="458" class="font-sans body-muted">Route A (remote del) &amp; Win Route B (local)</text>
+  <text x="64" y="474" class="font-sans body-muted">Auto-GC after trash_retention_days (30d)</text>
+
+  <!-- 1D: shamctl CLI -->
+  <rect x="40" y="498" width="276" height="114" rx="7" fill="#1c2330" stroke="#388bfd" stroke-width="1.2"/>
+  <text x="54" y="519" class="font-sans card-hdr c-blue">shamctl CLI (crates/vfsctl)</text>
+  <text x="54" y="539" class="font-sans body">• status, reconcile, pin / unpin, watch</text>
+  <text x="54" y="557" class="font-sans body">• hydrate, dehydrate, hold / release-hold</text>
+  <text x="54" y="575" class="font-sans body">• approve-delete, nuke-rebuild, shutdown</text>
+  <text x="54" y="596" class="font-mono mono">update --check/--force (GitHub Releases)</text>
+
+  <!-- ================= COLUMN 2: shamd & sync-core ================= -->
+  <rect x="386" y="98" width="514" height="528" rx="10" fill="#161b22" stroke="#8957e5" stroke-width="1.5"/>
+  <rect x="386" y="98" width="514" height="32" rx="10" fill="#221938"/>
+  <rect x="386" y="120" width="514" height="10" fill="#221938"/>
+  <line x1="386" y1="130" x2="900" y2="130" stroke="#30363d" stroke-width="1"/>
+  <text x="402" y="119" class="font-sans col-hdr c-purple">DAEMON (shamd) &amp; CORE ENGINE (crates/sync-core)</text>
+
+  <!-- 2A: SQLite WAL State Machine & Recovery -->
+  <rect x="402" y="144" width="482" height="150" rx="7" fill="#1c162b" stroke="#8957e5" stroke-width="1.2"/>
+  <text x="416" y="165" class="font-sans card-hdr c-purple">SQLite WAL State Machine (state.db) &amp; PathLockManager</text>
+
+  <!-- 5 State Pills -->
+  <rect x="416" y="177" width="84" height="26" rx="5" fill="#21262d" stroke="#8b949e" stroke-width="1"/>
+  <text x="458" y="194" text-anchor="middle" class="font-sans state-txt c-light">Placeholder</text>
+
+  <line x1="500" y1="190" x2="516" y2="190" stroke="#bc8cff" stroke-width="1.4" marker-end="url(#arr-purple)"/>
+
+  <rect x="518" y="177" width="56" height="26" rx="5" fill="#12261e" stroke="#2ea043" stroke-width="1"/>
+  <text x="546" y="194" text-anchor="middle" class="font-sans state-txt c-green">Clean</text>
+
+  <line x1="574" y1="190" x2="590" y2="190" stroke="#bc8cff" stroke-width="1.4" marker-end="url(#arr-purple)"/>
+
+  <rect x="592" y="177" width="54" height="26" rx="5" fill="#2b2111" stroke="#bb8009" stroke-width="1"/>
+  <text x="619" y="194" text-anchor="middle" class="font-sans state-txt c-amber">Dirty</text>
+
+  <line x1="646" y1="190" x2="662" y2="190" stroke="#bc8cff" stroke-width="1.4" marker-end="url(#arr-purple)"/>
+
+  <rect x="664" y="177" width="66" height="26" rx="5" fill="#12263f" stroke="#388bfd" stroke-width="1"/>
+  <text x="697" y="194" text-anchor="middle" class="font-sans state-txt c-blue">Syncing</text>
+
+  <rect x="744" y="177" width="126" height="26" rx="5" fill="#2b1922" stroke="#da3633" stroke-width="1"/>
+  <text x="807" y="194" text-anchor="middle" class="font-sans state-txt c-red">PendingDehydrate</text>
+
+  <!-- Rollback hint under Dirty <-> Syncing -->
+  <path d="M 697 203 L 697 214 L 619 214 L 619 205" fill="none" stroke="#e3b341" stroke-width="1.1" stroke-dasharray="3,2" marker-end="url(#arr-amber)"/>
+  <text x="712" y="216" class="font-sans body-muted">Startup: Syncing -&gt; Dirty</text>
+
+  <text x="416" y="238" class="font-sans body">• Tables: entries + pending_deletes  |  WAL mode + busy_timeout</text>
+  <text x="416" y="257" class="font-sans body">• Pinning: resists LRU eviction &amp; auto-rehydrates on remote edit</text>
+  <text x="416" y="276" class="font-sans body">• Nuke &amp; Rebuild: salvages Dirty/Syncing (or all cache) -&gt; fresh DB</text>
+
+  <!-- 2B (Left): 2-Stage stat Writeback & PendingDelete -->
+  <rect x="402" y="308" width="234" height="178" rx="7" fill="#1c2330" stroke="#388bfd" stroke-width="1.2"/>
+  <text x="416" y="329" class="font-sans card-hdr c-blue">2-Stage stat Writeback</text>
+  <text x="416" y="350" class="font-sans body">1. Debounce + local fsync</text>
+  <text x="416" y="368" class="font-sans body">2. Pre-stat vs DB baseline</text>
+  <text x="416" y="386" class="font-sans body">3. Upload .tmp_sync_&lt;uuid&gt;</text>
+  <text x="416" y="404" class="font-sans body">4. Post-stat (TOCTOU check)</text>
+  <text x="416" y="422" class="font-sans body-green">5a. Match -&gt; rename_atomic</text>
+  <text x="416" y="440" class="font-sans body-red">5b. Diff  -&gt; (conflict_&lt;ts&gt;)</text>
+  <line x1="414" y1="452" x2="624" y2="452" stroke="#30363d" stroke-width="1"/>
+  <text x="416" y="471" class="font-sans body-muted">PendingDelete: baseline &amp; hold check</text>
+
+  <!-- 2C (Right): Reconcile & Safety Guards -->
+  <rect x="650" y="308" width="234" height="178" rx="7" fill="#241c10" stroke="#bb8009" stroke-width="1.2"/>
+  <text x="664" y="329" class="font-sans card-hdr c-amber">Reconcile &amp; Safety Gates</text>
+  <text x="664" y="350" class="font-sans body">1. Check .vfs_root_marker</text>
+  <text x="676" y="367" class="font-sans body-muted">(missing -&gt; immediate abort)</text>
+  <text x="664" y="386" class="font-sans body">2. Quiet period + IgnoreMatcher</text>
+  <text x="676" y="403" class="font-sans body-muted">(.git / target / .recycle)</text>
+  <text x="664" y="422" class="font-sans body">3. Mass-Delete Circuit Breaker</text>
+  <text x="676" y="439" class="font-sans body-muted">(&gt;=10 cached OR &gt;=5% -&gt; halt)</text>
+  <line x1="662" y1="452" x2="872" y2="452" stroke="#423318" stroke-width="1"/>
+  <text x="664" y="471" class="font-sans body-muted">Hydrate: min_free_gb + LRU purge</text>
+
+  <!-- 2D (Bottom Left): IPC / Trigger / Lifecycle -->
+  <rect x="402" y="498" width="234" height="114" rx="7" fill="#1c2330" stroke="#30363d" stroke-width="1.2"/>
+  <text x="416" y="519" class="font-sans card-hdr">IPC, Trigger &amp; Lifecycle</text>
+  <text x="416" y="540" class="font-sans body">• Unix Socket / Named Pipe IPC</text>
+  <text x="416" y="558" class="font-sans body">• HTTP POST /trigger -&gt; reconcile</text>
+  <text x="416" y="576" class="font-sans body">• Daily Logs (7d) &amp; OS Alerts</text>
+  <text x="416" y="594" class="font-sans body-muted">• Win Mutex + 3-step WAL close</text>
+
+  <!-- 2E (Bottom Right): Pure Rust SMB Worker -->
+  <rect x="650" y="498" width="234" height="114" rx="7" fill="#0f292e" stroke="#2ea4ad" stroke-width="1.3"/>
+  <text x="664" y="519" class="font-sans card-hdr c-cyan">remote-smb (Pure Rust)</text>
+  <text x="664" y="540" class="font-sans body">• Dedicated OS thread (smb2)</text>
+  <text x="664" y="558" class="font-sans body">• TCP Probe + Backoff (1s..60s)</text>
+  <text x="664" y="576" class="font-sans body">• 256KiB stream • Sharing retry</text>
+  <text x="664" y="594" class="font-sans body-muted">• LocalMockRemote (dev/test)</text>
+
+  <!-- ================= COLUMN 3: REMOTE SERVER (SOURCE OF TRUTH) ================= -->
+  <rect x="960" y="98" width="296" height="528" rx="10" fill="#161b22" stroke="#2ea043" stroke-width="1.5"/>
+  <rect x="960" y="98" width="296" height="32" rx="10" fill="#13291c"/>
+  <rect x="960" y="120" width="296" height="10" fill="#13291c"/>
+  <line x1="960" y1="130" x2="1256" y2="130" stroke="#30363d" stroke-width="1"/>
+  <text x="976" y="119" class="font-sans col-hdr c-green">REMOTE SERVER (SOURCE OF TRUTH)</text>
+
+  <!-- 3A: Samba SMB3.1.1 -->
+  <rect x="976" y="144" width="264" height="86" rx="7" fill="#0f292e" stroke="#2ea4ad" stroke-width="1.2"/>
+  <text x="990" y="165" class="font-sans card-hdr c-cyan">Samba / SMB3.1.1 Share</text>
+  <text x="990" y="186" class="font-sans body">• LAN / Tailscale (TCP :445)</text>
+  <text x="990" y="204" class="font-sans body">• No kernel mount.cifs required</text>
+  <text x="990" y="220" class="font-sans body-muted">• Optional push hook -&gt; POST /trigger</text>
+
+  <!-- Arrow 3A -> 3B -->
+  <line x1="1108" y1="230" x2="1108" y2="246" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-green)" marker-start="url(#arr-green)"/>
+
+  <!-- 3B: ZFS Raw Directory -->
+  <rect x="976" y="248" width="264" height="138" rx="7" fill="#12261e" stroke="#2ea043" stroke-width="1.3"/>
+  <text x="990" y="269" class="font-sans card-hdr c-green">ZFS Dataset (Master Truth)</text>
+  <text x="990" y="290" class="font-sans body">• Raw directory (live files)</text>
+  <text x="990" y="309" class="font-mono mono">.vfs_root_marker  [Sentinel]</text>
+  <text x="990" y="328" class="font-mono mono">.tmp_sync_&lt;uuid&gt;  [Orphan GC]</text>
+  <text x="990" y="347" class="font-mono mono-red">name (conflict_&lt;ts&gt;).ext</text>
+  <text x="990" y="369" class="font-sans body-muted">Direct server edits &amp; ZFS snapshots</text>
+
+  <!-- 3C: Tier-2 Server Recycle -->
+  <rect x="976" y="400" width="264" height="100" rx="7" fill="#241c10" stroke="#bb8009" stroke-width="1.2"/>
+  <text x="990" y="421" class="font-sans card-hdr c-amber">Tier-2 Trash: .recycle/</text>
+  <text x="990" y="442" class="font-sans body">• Samba vfs_recycle module</text>
+  <text x="990" y="459" class="font-sans body">• Saves SMB deletes (uncached</text>
+  <text x="1000" y="475" class="font-sans body">placeholders &amp; Linux unlink)</text>
+  <text x="990" y="492" class="font-sans body-muted">• Ignored by client reconcile</text>
+
+  <!-- 3D: GitHub Releases -->
+  <rect x="976" y="514" width="264" height="98" rx="7" fill="#1c2330" stroke="#388bfd" stroke-width="1.2" stroke-dasharray="5,3"/>
+  <text x="990" y="535" class="font-sans card-hdr c-blue">GitHub Releases (kuwafu/sham)</text>
+  <text x="990" y="556" class="font-sans body">• sham-vX.Y.Z-windows-x86_64.zip</text>
+  <text x="990" y="574" class="font-sans body">• sham-vX.Y.Z-linux-x86_64.tar.gz</text>
+  <text x="990" y="594" class="font-mono mono">SHA256SUMS.txt (verified)</text>
+
+  <!-- ================= INTER-COLUMN ARROWS ================= -->
+  <!-- Gap 1 (x=332..386): VFS <-> sync-core -->
+  <line x1="316" y1="276" x2="399" y2="276" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+  <text x="359" y="268" text-anchor="middle" class="font-sans arrow-lbl c-blue">VFS I/O</text>
+
+  <!-- Gap 1: Cache/Trash <-> sync-core -->
+  <line x1="316" y1="432" x2="399" y2="432" stroke="#e3b341" stroke-width="1.6" marker-end="url(#arr-amber)" marker-start="url(#arr-amber)"/>
+  <text x="359" y="424" text-anchor="middle" class="font-sans arrow-lbl c-amber">Cache</text>
+  <text x="359" y="446" text-anchor="middle" class="font-sans arrow-lbl c-amber">Trash</text>
+
+  <!-- Gap 1: shamctl <-> IPC Server -->
+  <line x1="316" y1="556" x2="399" y2="556" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+  <text x="359" y="548" text-anchor="middle" class="font-sans arrow-lbl c-blue">IPC</text>
+  <text x="359" y="570" text-anchor="middle" class="font-sans arrow-lbl">JSON</text>
+
+  <!-- Gap 2 (x=900..960): SMB Worker -> Samba Share -->
+  <path d="M 884 552 L 930 552 L 930 187 L 973 187" fill="none" stroke="#39c5cf" stroke-width="2" marker-end="url(#arr-cyan)" marker-start="url(#arr-cyan)"/>
+  <rect x="903" y="346" width="54" height="34" rx="5" fill="#0d1117" stroke="#2ea4ad" stroke-width="1"/>
+  <text x="930" y="361" text-anchor="middle" class="font-sans arrow-lbl c-cyan">SMB3.1</text>
+  <text x="930" y="374" text-anchor="middle" class="font-sans arrow-lbl c-muted">:445</text>
+
+  <!-- Self-update dashed route in dedicated channel y=646 -->
+  <path d="M 178 612 L 178 646 L 1108 646 L 1108 615" fill="none" stroke="#58a6ff" stroke-width="1.5" stroke-dasharray="6,4" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+  <rect x="510" y="634" width="260" height="24" rx="12" fill="#0d1117" stroke="#388bfd" stroke-width="1"/>
+  <text x="640" y="650" text-anchor="middle" class="font-sans arrow-lbl c-blue">shamctl update: HTTPS + SHA256SUMS.txt</text>
+
+  <!-- ================= BOTTOM STRIP: SAFETY & RECOVERY GUARANTEES ================= -->
+  <rect x="24" y="668" width="1232" height="170" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.4"/>
+  <text x="40" y="690" class="font-sans col-hdr c-light">END-TO-END SAFETY &amp; RECOVERY GUARANTEES (v1.0.1)</text>
+
+  <!-- Safety Card 1 -->
+  <rect x="40" y="702" width="288" height="122" rx="7" fill="#1c2330" stroke="#bb8009" stroke-width="1.1"/>
+  <text x="54" y="723" class="font-sans card-hdr c-amber">Two-Tier Deletion Guard</text>
+  <text x="54" y="744" class="font-sans body">• Tier 1: Local SHAM_trash/ (ReadOnly,</text>
+  <text x="64" y="761" class="font-sans body-muted">30d retention GC, collision suffix)</text>
+  <text x="54" y="781" class="font-sans body">• Tier 2: Server .recycle/ (vfs_recycle)</text>
+  <text x="64" y="798" class="font-sans body-muted">protects uncached &amp; Linux deletes</text>
+
+  <!-- Safety Card 2 -->
+  <rect x="344" y="702" width="288" height="122" rx="7" fill="#1c2330" stroke="#bb8009" stroke-width="1.1"/>
+  <text x="358" y="723" class="font-sans card-hdr c-amber">Sentinel &amp; Circuit Breaker</text>
+  <text x="358" y="744" class="font-sans body">• Missing .vfs_root_marker aborts sync</text>
+  <text x="358" y="763" class="font-sans body">• Cached deletes &gt;=10 OR &gt;=5% trip CB</text>
+  <text x="358" y="782" class="font-sans body">• Sends OS alert (Toast / notify-send)</text>
+  <text x="358" y="801" class="font-mono mono">Resume: shamctl approve-delete</text>
+
+  <!-- Safety Card 3 -->
+  <rect x="648" y="702" width="288" height="122" rx="7" fill="#1c2330" stroke="#388bfd" stroke-width="1.1"/>
+  <text x="662" y="723" class="font-sans card-hdr c-blue">Zero-Overwrite Writeback</text>
+  <text x="662" y="744" class="font-sans body">• Pre-stat + upload .tmp_sync_ + post-stat</text>
+  <text x="662" y="763" class="font-sans body">• TOCTOU or remote diff -&gt; .conflict save</text>
+  <text x="662" y="782" class="font-sans body">• Dirty local files survive remote deletes</text>
+  <text x="662" y="801" class="font-sans body-muted">• Server mtime/size persisted after rename</text>
+
+  <!-- Safety Card 4 -->
+  <rect x="952" y="702" width="288" height="122" rx="7" fill="#1c2330" stroke="#8957e5" stroke-width="1.1"/>
+  <text x="966" y="723" class="font-sans card-hdr c-purple">Crash &amp; Self-Update Safety</text>
+  <text x="966" y="744" class="font-sans body">• Boot rolls back stuck Syncing -&gt; Dirty</text>
+  <text x="966" y="763" class="font-sans body">• shamctl nuke-rebuild salvages &amp; resets</text>
+  <text x="966" y="782" class="font-sans body">• Graceful VFS disconnect + WAL checkpoint</text>
+  <text x="966" y="801" class="font-sans body-muted">• Verified update stops, swaps &amp; restarts</text>
+</svg>
